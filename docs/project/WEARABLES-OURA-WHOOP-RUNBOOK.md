@@ -26,12 +26,47 @@ Secrets server-side, sem valores neste documento:
 - `WEARABLE_TOKEN_ACTIVE_KEY_ID`
 - `OURA_CLIENT_ID` / `OURA_CLIENT_SECRET`
 - `WHOOP_CLIENT_ID` / `WHOOP_CLIENT_SECRET`
-- já preservados: `STRAVA_CLIENT_ID` / `STRAVA_CLIENT_SECRET`, `POLAR_CLIENT_ID` / `POLAR_CLIENT_SECRET`
+- `STRAVA_CLIENT_ID` / `STRAVA_CLIENT_SECRET`, `POLAR_CLIENT_ID` / `POLAR_CLIENT_SECRET`
+  devem receber somente credenciais novas, emitidas após a revogação/rotação das
+  credenciais expostas. Valores antigos ou retirados de screenshots são proibidos.
 - `APP_URL`, `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`
 
 Callback único esperado pelo código:
 
 `https://<project-ref>.supabase.co/functions/v1/wearable-connect/callback`
+
+Redirects exatos desta implantação:
+
+| Ambiente | Redirect URI enviado pelo código |
+|---|---|
+| Staging isolado | `https://ifymocggowdlqqcxugko.supabase.co/functions/v1/wearable-connect/callback` |
+| Produção | `https://zshrcgbyhzxpnlccssyz.supabase.co/functions/v1/wearable-connect/callback` |
+
+No painel Strava, o campo é **Authorization Callback Domain**, portanto cadastrar
+somente o host de staging `ifymocggowdlqqcxugko.supabase.co`; o `redirect_uri`
+enviado em runtime continua sendo a URL completa de staging acima. A documentação
+Strava exige que o redirect esteja dentro desse domínio. No Polar AccessLink,
+cadastrar a URL completa de staging: o `redirect_uri` enviado precisa ser idêntico
+a uma URL registrada. Não cadastrar o host/redirect de produção enquanto o E2E de
+staging e o QA independente não estiverem verdes.
+
+### Secret manager sem material exposto
+
+1. Rotacionar/revogar nos provedores com confirmação humana no momento da ação.
+2. No Supabase Dashboard do projeto de staging, criar apenas os quatro nomes
+   `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET`, `POLAR_CLIENT_ID` e
+   `POLAR_CLIENT_SECRET`, colando diretamente os valores recém-emitidos. Nunca
+   colocar valor em comando, arquivo `.env`, clipboard compartilhado, Git, ticket,
+   log ou screenshot.
+3. Inventariar depois somente a presença dos nomes no secret manager; não exibir
+   valor, digest ou prefixo.
+4. Executar OAuth com a conta controlada do Matheus e confirmar que callback,
+   escopos, sync, refresh, disconnect e exclusão não registram tokens em logs.
+5. Rollback de staging: desconectar/revogar o grant de teste, remover os quatro
+   secrets do projeto isolado e manter produção inalterada.
+6. Somente após QA independente e decisão de promoção, repetir o processo com
+   credenciais/redirect de produção; nunca copiar o secret de staging para Git ou
+   documentação.
 
 Não registrar apps, alterar redirect URIs ou preencher secrets sem aprovação explícita. Ausência ou keyring inválido retorna `config_required` e não inicia OAuth.
 
