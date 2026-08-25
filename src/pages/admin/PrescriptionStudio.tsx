@@ -184,6 +184,7 @@ export default function PrescriptionStudio() {
   const [status, setStatus]           = useState<Record<string, GenStatus>>({});
   const [results, setResults]         = useState<Record<string, any>>({});
   const [cardioPlanIds, setCardioPlanIds] = useState<Partial<Record<"corrida" | "natacao" | "ciclismo", string>>>({});
+  const [cardioPlanVersions, setCardioPlanVersions] = useState<Partial<Record<"corrida" | "natacao" | "ciclismo", string>>>({});
   const [savingCardio, setSavingCardio] = useState<Partial<Record<"corrida" | "natacao" | "ciclismo", boolean>>>({});
   const [savedCardio, setSavedCardio] = useState<Partial<Record<"corrida" | "natacao" | "ciclismo", boolean>>>({});
   const [generating, setGenerating]   = useState(false);
@@ -551,7 +552,7 @@ export default function PrescriptionStudio() {
     setGenerating(true); setError(""); setPdfs([]); setScheduledSummaries([]);
     const st: Record<string, GenStatus> = {};
     modalities.forEach((modality) => { st[modality] = "idle"; });
-    setStatus(st); setResults({}); setCardioPlanIds({}); setSavingCardio({}); setSavedCardio({});
+    setStatus(st); setResults({}); setCardioPlanIds({}); setCardioPlanVersions({}); setSavingCardio({}); setSavedCardio({});
     setPublished(null); setActiveBundleId(null); setResultCycleId(null);
 
     const firstTarget = scheduleTargets[0];
@@ -594,6 +595,7 @@ export default function PrescriptionStudio() {
         let generatedCardio = {
           plans: {} as Partial<Record<"corrida" | "natacao" | "ciclismo", CardioPlanDraft>>,
           planIds: {} as Partial<Record<"corrida" | "natacao" | "ciclismo", string>>,
+          planVersions: {} as Partial<Record<"corrida" | "natacao" | "ciclismo", string>>,
         };
         let strengthPlan: any = null;
         let strengthPlanId: string | null = null;
@@ -705,7 +707,7 @@ export default function PrescriptionStudio() {
           generatedCardio = captureGeneratedCardioPlan(
             generatedCardio,
             modality as "corrida" | "natacao" | "ciclismo",
-            { id: data?.id, plan: data?.plan },
+            { id: data?.id, plan: data?.plan, updated_at: data?.updated_at },
           );
           await linkBundleItem(modality, "running_plan", data.id);
           if (!firstRunningPlanId) firstRunningPlanId = data.id;
@@ -787,6 +789,7 @@ export default function PrescriptionStudio() {
         preparedCycleIds.add(cycle.id);
         setResults({ ...newResults });
         setCardioPlanIds({ ...generatedCardio.planIds });
+        setCardioPlanVersions({ ...generatedCardio.planVersions });
         setResultCycleId(cycle.id);
       }
 
@@ -808,15 +811,17 @@ export default function PrescriptionStudio() {
 
   async function saveCardioDraft(modality: "corrida" | "natacao" | "ciclismo", plan: CardioPlanDraft) {
     const planId = cardioPlanIds[modality];
-    if (!planId || !studentId || !companyId) {
-      toast.error("Não encontrei o ID persistido deste plano. Gere a prescrição novamente antes de salvar.");
+    const expectedUpdatedAt = cardioPlanVersions[modality];
+    if (!planId || !expectedUpdatedAt) {
+      toast.error("Não encontrei a versão persistida deste plano. Gere a prescrição novamente antes de salvar.");
       return;
     }
     setSavingCardio((current) => ({ ...current, [modality]: true }));
     setSavedCardio((current) => ({ ...current, [modality]: false }));
     try {
-      await saveCardioPlanDraft(db, { planId, studentId, companyId, plan });
-      setResults((current) => ({ ...current, [modality]: plan }));
+      const saved = await saveCardioPlanDraft(supabase, { planId, expectedUpdatedAt, plan });
+      setResults((current) => ({ ...current, [modality]: saved.plan }));
+      setCardioPlanVersions((current) => ({ ...current, [modality]: saved.updatedAt }));
       setSavedCardio((current) => ({ ...current, [modality]: true }));
       const modalityName = modality === "natacao" ? "natação" : modality === "ciclismo" ? "ciclismo" : "corrida";
       toast.success(`Plano de ${modalityName} salvo no app do aluno.`);

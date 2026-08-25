@@ -17,15 +17,19 @@ const plan = {
   ignored_field: "não persistir",
 };
 
+const generatedAt = "2026-08-25T18:00:00.000Z";
+
 describe("cardio plan persistence", () => {
   it("retains the persisted row id together with the generated draft", () => {
-    const state = captureGeneratedCardioPlan({ plans: {}, planIds: {} }, "corrida", {
+    const state = captureGeneratedCardioPlan({ plans: {}, planIds: {}, planVersions: {} }, "corrida", {
       id: "plan-1",
       plan,
+      updated_at: generatedAt,
     });
 
     expect(state.planIds.corrida).toBe("plan-1");
     expect(state.plans.corrida).toBe(plan);
+    expect(state.planVersions.corrida).toBe(generatedAt);
   });
 
   it("keeps only the editable running_plans columns", () => {
@@ -45,21 +49,21 @@ describe("cardio plan persistence", () => {
     });
   });
 
-  it("updates by plan, student and company and fails closed when no row matches", async () => {
-    const rpc = vi.fn().mockResolvedValue({ data: null, error: { message: "Plano não encontrado." } });
+  it("invokes the authenticated edge with only the plan id, version and editable draft", async () => {
+    const invoke = vi.fn().mockResolvedValue({ data: null, error: { message: "Plano não encontrado." } });
 
-    await expect(saveCardioPlanDraft({ rpc } as never, {
+    await expect(saveCardioPlanDraft({ functions: { invoke } } as never, {
       planId: "plan-1",
-      studentId: "student-1",
-      companyId: "company-1",
+      expectedUpdatedAt: generatedAt,
       plan,
     })).rejects.toThrow("não encontrado");
 
-    expect(rpc).toHaveBeenCalledWith("update_running_plan_draft", {
-      _plan_id: "plan-1",
-      _student_id: "student-1",
-      _company_id: "company-1",
-      _plan: buildCardioPlanPatch(plan),
+    expect(invoke).toHaveBeenCalledWith("update-running-plan-draft", {
+      body: {
+        plan_id: "plan-1",
+        expected_updated_at: generatedAt,
+        plan: buildCardioPlanPatch(plan),
+      },
     });
   });
 });
