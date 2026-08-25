@@ -45,4 +45,25 @@ describe("CardioPlanEditor", () => {
     fireEvent.click(screen.getByRole("button", { name: "Salvar alterações de corrida" }));
     expect(onSave).toHaveBeenCalledWith(current);
   });
+
+  it("recalculates weekly volume and never removes the final session", () => {
+    let current = {
+      ...cardioPlan,
+      weeks: [{ ...cardioPlan.weeks[0], volume_km: 99, volume_hours: 99 }],
+    };
+    const onChange = vi.fn((next) => { current = next; });
+    const { rerender } = render(
+      <CardioPlanEditor modality="corrida" plan={current} onChange={onChange} onSave={vi.fn()} />,
+    );
+
+    fireEvent.change(screen.getByLabelText("Dist. km"), { target: { value: "8.5" } });
+    expect(current.weeks[0].volume_km).toBe(8.5);
+    rerender(<CardioPlanEditor modality="corrida" plan={current} onChange={onChange} onSave={vi.fn()} />);
+
+    fireEvent.change(screen.getByLabelText("Principal"), { target: { value: "60" } });
+    expect(current.weeks[0].volume_hours).toBe(1.3);
+    rerender(<CardioPlanEditor modality="corrida" plan={current} onChange={onChange} onSave={vi.fn()} />);
+
+    expect(screen.getByRole("button", { name: "Remover sessão 1 da semana 1" })).toBeDisabled();
+  });
 });

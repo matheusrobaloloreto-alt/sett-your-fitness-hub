@@ -18,6 +18,10 @@ describe("cardio plan editor RPC contract", () => {
     expect(migration).toContain("rp.id = _plan_id");
     expect(migration).toContain("rp.student_id = _student_id");
     expect(migration).toContain("rp.company_id = _company_id");
+    expect(migration).toContain("pg_column_size(_plan) > 1048576");
+    expect(migration).toContain("Cada semana precisa conter entre 1 e 14 sessões");
+    expect(migration).toContain("volume_hours");
+    expect(migration).toContain("weeks = v_weeks");
     expect(migration).toContain("revoke all on function public.update_running_plan_draft(uuid, uuid, uuid, jsonb) from public, anon");
     expect(client).toContain('db.rpc("update_running_plan_draft"');
   });

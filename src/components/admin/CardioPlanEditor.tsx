@@ -56,8 +56,27 @@ function clonePlan(plan: CardioPlanDraft): CardioPlanDraft {
   return JSON.parse(JSON.stringify(plan));
 }
 
-function numericValue(value: string) {
-  return value === "" ? "" : Number(value);
+function numericValue(value: string, emptyValue: number | null) {
+  return value === "" ? emptyValue : Number(value);
+}
+
+function round1(value: number) {
+  return Math.round(value * 10) / 10;
+}
+
+function recalculateWeekVolume(week: CardioWeekDraft, modality: CardioPlanEditorProps["modality"]) {
+  const sessions = Array.isArray(week.sessions) ? week.sessions : [];
+  week.volume_hours = round1(sessions.reduce((total, session) => total + (Number(session.total_min) || 0), 0) / 60);
+  if (modality === "natacao") {
+    week.volume_km = null;
+    return;
+  }
+  const distances = sessions
+    .map((session) => session.distance_km)
+    .filter((distance) => distance !== null && distance !== undefined && distance !== "")
+    .map(Number)
+    .filter(Number.isFinite);
+  week.volume_km = distances.length ? round1(distances.reduce((total, distance) => total + distance, 0)) : null;
 }
 
 export function CardioPlanEditor({ modality, plan, onChange, onSave, saving = false, saved = false }: CardioPlanEditorProps) {
@@ -81,6 +100,7 @@ export function CardioPlanEditor({ modality, plan, onChange, onSave, saving = fa
       session.total_min = [session.warmup_min, session.main_min, session.cooldown_min]
         .reduce<number>((total, minutes) => total + (Number(minutes) || 0), 0);
     }
+    recalculateWeekVolume(next.weeks![weekIndex], modality);
     onChange(next);
   };
   const addSession = (weekIndex: number) => {
@@ -103,11 +123,15 @@ export function CardioPlanEditor({ modality, plan, onChange, onSave, saving = fa
       intervals: null,
       notes: "",
     });
+    recalculateWeekVolume(week, modality);
     onChange(next);
   };
   const removeSession = (weekIndex: number, sessionIndex: number) => {
     const next = clonePlan(plan);
-    next.weeks?.[weekIndex]?.sessions?.splice(sessionIndex, 1);
+    const week = next.weeks?.[weekIndex];
+    if (!week?.sessions || week.sessions.length <= 1) return;
+    week.sessions.splice(sessionIndex, 1);
+    recalculateWeekVolume(week, modality);
     onChange(next);
   };
 
@@ -151,7 +175,13 @@ export function CardioPlanEditor({ modality, plan, onChange, onSave, saving = fa
                   <div key={sessionIndex} className="rounded-lg border border-slate-200 bg-slate-50/60 p-2.5">
                     <div className="mb-2 flex items-center justify-between gap-2">
                       <p className="text-xs font-semibold uppercase tracking-wide text-[#8B7355]">Sessão {sessionNumber}</p>
-                      <button type="button" onClick={() => removeSession(weekIndex, sessionIndex)} className="inline-flex items-center gap-1 text-xs text-red-600">
+                      <button
+                        type="button"
+                        aria-label={`Remover sessão ${sessionNumber} da semana ${weekNumber}`}
+                        disabled={(week.sessions || []).length <= 1}
+                        onClick={() => removeSession(weekIndex, sessionIndex)}
+                        className="inline-flex items-center gap-1 text-xs text-red-600 disabled:cursor-not-allowed disabled:text-slate-300"
+                      >
                         <Trash2 className="h-3.5 w-3.5" /> Remover
                       </button>
                     </div>
@@ -191,7 +221,12 @@ export function CardioPlanEditor({ modality, plan, onChange, onSave, saving = fa
                             step={field === "distance_km" ? "0.1" : "1"}
                             className="mt-1 h-8 px-1 text-xs"
                             value={session[field] ?? ""}
-                            onChange={(event) => updateSession(weekIndex, sessionIndex, field, numericValue(event.target.value))}
+                            onChange={(event) => updateSession(
+                              weekIndex,
+                              sessionIndex,
+                              field,
+                              numericValue(event.target.value, field === "distance_km" ? null : 0),
+                            )}
                           />
                         </label>
                       ))}
