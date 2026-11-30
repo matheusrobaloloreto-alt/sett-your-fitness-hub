@@ -24,7 +24,19 @@ Matheus confirmou que o pedido se refere ao Dashboard. A correção adiciona o b
 - ✅ Os quatro erros de TypeScript foram resolvidos anotando o retorno da fábrica de dados de teste com `WeeklyAwareExercise & { id: number }`. Sem `any`, exclusão de testes ou mudança na lógica de treino. `tsc -p tsconfig.app.json --noEmit` passou com a configuração oficial.
 - ✅ 111 testes relevantes em 13 arquivos: histórico/revisão de feedback, edição em massa, periodização semanal, escopo/snapshot/layout do Dashboard e renovações. Lint dos arquivos alterados e build passaram.
 - ✅ Cache do service worker atualizado de v21 para v22, preservando o fallback existente.
-- ❌ Publicação e conferência autenticada da nova consulta (em andamento): autorizadas pelo Matheus após os testes. Base remota conferida novamente antes da promoção. Nenhuma migração ou mudança de dados é necessária.
+- ✅ Publicação e conferência autenticada concluídas em 30/11/2026. Deploy `6b0dbf30ac8297c8d29ae154`, código `be37b036`, sobre a base de produção `0656ac1`. Nenhuma migração ou escrita em feedbacks foi necessária.
 - Antes da publicação: três respostas, uma revisada, checksum `6ea9de3bfbde743dc438730b31bda9ab`. Conferir novamente após consultar o histórico.
 
 Evidências locais: `output/nps-history-1440.png`, `output/nps-history-390.png`; logs `/tmp/nps-history-*.log`. O roteiro de navegador usa apenas nomes e respostas sintéticos. Não há credenciais ou respostas pessoais nos arquivos versionados.
+
+## Conferência final de produção
+
+- URL: https://www.settapp.com.br/admin → Feedback de ciclo pendente → Histórico de NPS.
+- Chrome autenticado: botão habilitado, histórico aberto com três respostas — uma revisada e duas pendentes. Nenhuma resposta foi marcada como revisada durante a consulta. A aba foi mantida aberta como entrega ao Matheus.
+- Antes/depois: três respostas, uma revisada, checksum idêntico `6ea9de3bfbde743dc438730b31bda9ab`.
+- Cinco assets de entrada HTTP 200; chunk do histórico e service worker publicados conferidos byte a byte contra o pacote validado.
+- A lógica de edição em massa, periodização semanal e WorkoutBuilder permanece byte a byte igual à base de produção; o ajuste de TypeScript altera apenas a tipagem da fábrica de dados de teste. Não houve mudança em autenticação, permissões, cobrança ou automações.
+- Escopo final: cinco arquivos do histórico/documentação, um teste com a tipagem corrigida e o contador do cache do service worker.
+- TypeScript oficial completo e lint: zero erros. Testes relevantes: 111 aprovados em 13 arquivos. Build e navegador local em 1440/390 px aprovados. Conferência adicional real autenticada realizada após publicação.
+
+Não há pendência conhecida desta entrega. Os testes não constituem garantia de ausência absoluta de defeitos em todo o aplicativo.
