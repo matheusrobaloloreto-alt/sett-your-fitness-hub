@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bootstrapAuthTheme, migrateLegacySupabaseSession } from "./supabaseAuthBootstrap";
 
 const backend = "https://sett-example.supabase.co";
@@ -11,7 +11,21 @@ function session(id: string, options: { issuer?: string; subject?: string } = {}
   return JSON.stringify({ access_token: `e30.${claims}.signature`, refresh_token: "fixture-refresh", user: { id }, expires_at: 1 });
 }
 
-beforeEach(() => localStorage.clear());
+// Node's Web Storage global is separate from the browser storage this bootstrap uses.
+// Give each test an isolated Storage implementation instead of depending on the host.
+beforeEach(() => {
+  const values = new Map<string, string>();
+  const storage: Storage = {
+    get length() { return values.size; },
+    clear: () => values.clear(),
+    getItem: key => values.get(String(key)) ?? null,
+    setItem: (key, value) => { values.set(String(key), String(value)); },
+    removeItem: key => { values.delete(String(key)); },
+    key: index => [...values.keys()][index] ?? null,
+  };
+  vi.stubGlobal("localStorage", storage);
+});
+afterEach(() => vi.unstubAllGlobals());
 
 describe("SETT session and theme bootstrap", () => {
   it("moves the same project's expired access token with its refresh token intact and paints the user's theme", () => {
