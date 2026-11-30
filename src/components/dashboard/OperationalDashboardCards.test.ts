@@ -3,7 +3,7 @@ import { WhatsAppChatPanelContext } from "@/components/WhatsAppChatPanelContext"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { openStudentChat } from "@/lib/studentChat";
 import { AssessmentDashboardCard, OperationalContactCadenceCard, WorkoutFeedbackDashboardCard, hasPublishedFirstTraining, isPublishedFirstCardioPlan, useAssignedDashboardStudents } from "./OperationalDashboardCards";
 import { prescriptionDeadlineTone } from "@/pages/admin/AdminDashboard";
@@ -23,6 +23,12 @@ vi.mock("@/lib/studentChat", async importOriginal => ({
 }));
 
 describe("functional dashboard queues", () => {
+  beforeEach(() => {
+    const metadata = { select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(),
+      in: vi.fn().mockReturnThis(), order: vi.fn().mockReturnThis(),
+      range: vi.fn().mockResolvedValue({ data: [], error: null }) };
+    from.mockImplementation(() => metadata);
+  });
   it("shows open renewals by contract month, including late-month deadlines and the year boundary", () => {
     const enrollment = (id: string, end_date: string | null, status = "active", student_id = id) => ({
       id, student_id, end_date, status, created_at: "2026-12-01T12:00:00Z", trainer_id: null, students: null, plans: null,
@@ -102,8 +108,8 @@ describe("functional dashboard queues", () => {
     const scope = { companyId: "company-a", actorId: "staff-a", role: "admin" };
     const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
     const range = vi.fn().mockResolvedValue({ error: null, data: [
-      { chat_id: "waiting", student_name: "Aguardando resposta", unanswered: true, without_team_message: false },
-      { chat_id: "follow-up", student_name: "Aguardando contato", unanswered: false, without_team_message: true },
+      { chat_id: "waiting", student_id: "student-waiting", student_status: "active", student_name: "Aguardando resposta", unanswered: true, without_team_message: false },
+      { chat_id: "follow-up", student_id: "student-follow-up", student_status: "pending", student_name: "Aguardando contato", unanswered: false, without_team_message: true },
       { chat_id: "closed-day", student_name: "Relógio pausado", first_unanswered_at: "2025-01-01T00:00:00Z",
         unanswered: false, without_team_message: false },
     ] });
@@ -130,7 +136,7 @@ describe("functional dashboard queues", () => {
     const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
     const otherCompany = ["dashboard-operational-cadence", "company-b", null];
     client.setQueryData(otherCompany, []);
-    const pending = { chat_id: "waiting", student_name: "Contato", unanswered: true, without_team_message: true };
+    const pending = { chat_id: "waiting", student_id: "student-waiting", student_status: "active", student_name: "Contato", unanswered: true, without_team_message: true };
     const range = vi.fn().mockResolvedValueOnce({ data: [pending], error: null })
       .mockResolvedValueOnce({ data: [], error: null })
       .mockResolvedValue({ data: [pending], error: null });

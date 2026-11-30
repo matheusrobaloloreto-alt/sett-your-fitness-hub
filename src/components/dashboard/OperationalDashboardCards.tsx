@@ -16,6 +16,10 @@ import { normalizeSalesStage } from "@/lib/salesFunnelView";
 import { readForIds, readPages, type Page } from "@/lib/pagedRead";
 import { OPEN_ENROLLMENT_STATUSES, PORTFOLIO_TRAINER_COLUMN } from "@/lib/studentRoster";
 import { dashboardFeedbackAction, readDashboardFeedbackOrigins } from "@/lib/dashboardFeedback";
+import {
+  cadenceStudentStatusLabel, getCadencePendingAt, getCadenceReason, selectContactCadenceRows,
+  type CadenceAge, type CadenceAudience, type CadenceReason, type OperationalCadenceRow,
+} from "@/lib/dashboardContactCadence";
 
 type Scope = { companyId: string; actorId: string; role: string; studentIds?: string[] };
 
@@ -293,18 +297,6 @@ export function isPublishedFirstCardioPlan(
   return plan.status === "active" || plan.status === "completed";
 }
 
-type OperationalCadenceRow = {
-  chat_id: string;
-  contact_name: string | null;
-  student_id: string | null;
-  student_name: string | null;
-  first_unanswered_at: string | null;
-  last_team_message_at: string | null;
-  chat_created_at: string | null;
-  unanswered: boolean;
-  without_team_message: boolean;
-};
-
 const contactCadenceClient = supabase as unknown as {
   rpc(name: "operational_contact_cadence_status", args: { _company_id: string; _student_ids?: string[] }): {
     order(column: "chat_id"): { range(from: number, to: number): Page<OperationalCadenceRow> };
@@ -312,7 +304,9 @@ const contactCadenceClient = supabase as unknown as {
 };
 
 export function OperationalContactCadenceCard({ scope, routePrefix, allowChat = true }: { scope: Scope | null; routePrefix: string; allowChat?: boolean }) {
-  const [filter, setFilter] = useState<"all" | "unanswered" | "without_team_message">("all");
+  const [filter, setFilter] = useState<CadenceReason>("all");
+  const [audience, setAudience] = useState<CadenceAudience>("students");
+  const [age, setAge] = useState<CadenceAge>("recent");
   const [realtimeUnavailable, setRealtimeUnavailable] = useState(false);
   const companyId = scope?.companyId;
   const actorId = scope?.actorId;
@@ -330,6 +324,31 @@ export function OperationalContactCadenceCard({ scope, routePrefix, allowChat = 
         .rpc("operational_contact_cadence_status", { _company_id: companyId, _student_ids: ids })
         .order("chat_id").range(from, to);
       return studentIds ? readForIds(studentIds, (ids, from, to) => page(from, to, ids)) : readPages(page);
+    },
+  });
+  // Metadata is deliberately independent: roster failures must never erase pending chats.
+  const scopedStudentIds = scope?.studentIds;
+  const queue = (query.data ?? []).filter(row => !scopedStudentIds
+    || (row.student_id && scopedStudentIds.includes(row.student_id)));
+  const linkedIds = [...new Set(queue.flatMap(row => row.student_id ? [row.student_id] : []))].sort();
+  const metadata = useQuery({
+    queryKey: ["dashboard-operational-cadence-metadata", companyId, scope, linkedIds],
+    enabled: Boolean(scope && linkedIds.length),
+    queryFn: async () => {
+      const students = await readForIds(linkedIds, (ids, from, to) => supabase.from("students")
+        .select("id, assigned_trainer_id").eq("company_id", companyId!).in("id", ids).order("id").range(from, to));
+      const assignedIds = [...new Set(students.flatMap(student => student.assigned_trainer_id ? [student.assigned_trainer_id] : []))];
+      // profiles has no company_id. Verify membership before reading any profile.
+      const members = await readForIds(assignedIds, (ids, from, to) => supabase.from("company_members")
+        .select("user_id").eq("company_id", companyId!).in("user_id", ids).order("user_id").range(from, to));
+      const memberIds = [...new Set(members.map(member => member.user_id))];
+      const profiles = await readForIds(memberIds, (ids, from, to) => supabase.from("profiles")
+        .select("user_id, full_name").in("user_id", ids).order("user_id").range(from, to));
+      const names = new Map(profiles.map(profile => [profile.user_id, profile.full_name]));
+      return new Map(students.map(student => [student.id, {
+        assigned: Boolean(student.assigned_trainer_id),
+        name: student.assigned_trainer_id ? names.get(student.assigned_trainer_id) : null,
+      }]));
     },
   });
   useEffect(() => {
@@ -386,33 +405,64 @@ export function OperationalContactCadenceCard({ scope, routePrefix, allowChat = 
     wasChatOpen.current = isChatOpen;
   }, [companyId, isChatOpen, queryClient]);
 
-  const waitingSince = (row: OperationalCadenceRow) => Date.parse(
-    (filter !== "without_team_message" && row.unanswered && row.first_unanswered_at)
-    || row.last_team_message_at || row.chat_created_at || row.first_unanswered_at || "",
-  );
-  const rows = (query.data ?? []).filter(row => filter === "all" ? row.unanswered || row.without_team_message : row[filter])
-    .sort((a, b) => waitingSince(a) - waitingSince(b));
+  const now = Date.now();
+  const rows = selectContactCadenceRows(queue, { reason: filter, audience, age, now });
+  const countAudience = (value: CadenceAudience) => selectContactCadenceRows(queue, { reason: filter, audience: value, age, now }).length;
+  const countAge = (value: CadenceAge) => selectContactCadenceRows(queue, { reason: filter, audience, age: value, now }).length;
 
   return <DashboardCard title="Cadência de contatos" icon={MessageCircle}>
     {!scope || query.isLoading || query.error ? <DashboardQueueState loading={query.isLoading} error={query.error}
       empty="A cadência precisa de acesso às mensagens da equipe." /> : <div className="space-y-2">
+      <div role="group" aria-label="Tipo de contato" className="flex flex-wrap gap-1.5">
+        {([["students", "Alunos"], ["unlinked", "Contatos sem vínculo"]] as const).map(([value, label]) =>
+          <Button key={value} type="button" size="sm" variant={audience === value ? "default" : "outline"}
+            aria-pressed={audience === value} onClick={() => setAudience(value)}>{label} ({countAudience(value)})</Button>)}
+      </div>
+      <div role="group" aria-label="Idade da pendência" className="flex flex-wrap gap-1.5">
+        {([["recent", "Recentes"], ["old", "Histórico antigo (90 dias)"]] as const).map(([value, label]) =>
+          <Button key={value} type="button" size="sm" variant={age === value ? "default" : "outline"}
+            aria-pressed={age === value} onClick={() => setAge(value)}>{label} ({countAge(value)})</Button>)}
+      </div>
+      <p className="text-xs text-muted-foreground">Recentes: pendências com menos de 90 dias ou sem data confirmada. Histórico antigo: 90 dias ou mais.
+        {" "}A data considera o motivo selecionado: primeira mensagem sem resposta ou última mensagem da equipe (na ausência, criação da conversa).</p>
       <div role="group" aria-label="Filtrar cadência de contatos" className="flex flex-wrap gap-1.5">
         {([["all", "Todas"], ["unanswered", "Sem resposta há 24h"], ["without_team_message", "Sem mensagem há 7 dias"]] as const)
           .map(([value, label]) => <Button key={value} type="button" size="sm" variant={filter === value ? "default" : "outline"}
             aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</Button>)}
       </div>
-      {rows.length ? <div className="max-h-56 space-y-2 overflow-auto">{rows.map(row =>
+      {metadata.error && linkedIds.length > 0 && <p role="alert" className="text-xs text-destructive">
+        Não foi possível carregar os treinadores. A fila de contatos continua disponível.
+      </p>}
+      {rows.length ? <div className="max-h-56 space-y-2 overflow-auto">{rows.map(row => {
+        const pendingAt = getCadencePendingAt(row, filter);
+        const reason = filter === "all" ? getCadenceReason(row) : filter;
+        const trainer = row.student_id ? metadata.data?.get(row.student_id) : undefined;
+        const trainerLabel = metadata.error ? "Indisponível" : metadata.isLoading ? "Carregando…"
+          : !trainer ? "Não confirmado" : trainer.name || (trainer.assigned ? "Nome não disponível" : "Não atribuído");
+        return (
         <div key={row.chat_id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-secondary/40 p-3">
           <div className="min-w-0">
-            <p className="break-words text-sm font-medium">{row.student_name || row.contact_name || "Contato sem nome"}</p>
+            <p className="break-words text-sm font-medium">{(row.student_id && row.student_name) || row.contact_name || "Contato sem nome"}</p>
             <p className="text-xs text-muted-foreground">
-              {[row.unanswered && "Sem resposta há 24h", row.without_team_message && "Sem mensagem da equipe há 7 dias"].filter(Boolean).join(" · ")}
+              {filter === "all"
+                ? [row.unanswered && "Sem resposta há 24h", row.without_team_message && "Sem mensagem da equipe há 7 dias"].filter(Boolean).join(" · ")
+                : reason === "unanswered" ? "Sem resposta há 24h" : "Sem mensagem da equipe há 7 dias"}
             </p>
+            {row.student_id ? <>
+              <p className="text-xs text-muted-foreground">Treinador: {trainerLabel}</p>
+              <p className="text-xs text-muted-foreground">Status: {cadenceStudentStatusLabel(row.student_status)}</p>
+            </> : <>
+              <p className="text-xs text-muted-foreground">Treinador: Não atribuído a aluno</p>
+              <p className="text-xs text-muted-foreground">Status: Contato sem vínculo com aluno</p>
+            </>}
+            <p className="text-xs text-muted-foreground">{pendingAt === null ? "Sem data confirmada"
+              : `Pendência desde ${format(new Date(pendingAt), "dd/MM/yyyy HH:mm")}`}</p>
           </div>
           {allowChat && <Link className={actionClass} to={`/${routePrefix}/whatsapp-chat`} state={{ chatId: row.chat_id }} onClick={event => {
             if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && requestWhatsAppChatPanel({ chatId: row.chat_id })) event.preventDefault();
           }}>Abrir conversa</Link>}
-        </div>)}</div> : <DashboardQueueState empty="Nenhum contato neste filtro." />}
+        </div>);
+      })}</div> : <DashboardQueueState empty="Nenhum contato neste filtro." />}
     </div>}
   </DashboardCard>;
 }
