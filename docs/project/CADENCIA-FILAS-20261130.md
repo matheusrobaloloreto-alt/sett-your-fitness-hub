@@ -37,3 +37,7 @@ Registrar resultado final de testes, TypeScript, lint e build antes de entrega. 
 - Nenhum teste enviou WhatsApp, alterou alunos, treinos, vínculos ou histórico reais. Produção foi consultada apenas em modo leitura para confirmar campos.
 
 **Pendente:** publicação e conferência autenticada na versão publicada, por instrução do usuário de não fazer deploy. Corrigir os quatro erros de tipagem herdados antes de exigir gate geral de TypeScript verde.
+
+## Atualização da rodada de publicação
+
+Os quatro erros de tipagem foram resolvidos pela correção publicada em `be37b036`, integrada ao candidato da Cadência. A suíte completa foi repetida após reparar dois testes herdados; 3.254 casos passaram sem falhas. Estado atual de publicação e limitações dos testes opt-in: consultar `RELEASE-CADENCIA-20261130.md`.
