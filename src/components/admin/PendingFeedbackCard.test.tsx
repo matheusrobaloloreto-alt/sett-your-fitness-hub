@@ -11,7 +11,7 @@ const api = vi.hoisted(() => ({ failRead: false, failWrite: false, failNames: fa
 vi.mock('@/integrations/supabase/client', () => ({ supabase: { from: (table: string) => {
   let write = false; const filters: string[] = [];
   const q: Record<string, unknown> = {};
-  for (const method of ['select', 'order', 'limit']) q[method] = () => q;
+  for (const method of ['select', 'order', 'limit', 'range']) q[method] = () => q;
   q.eq = (key: string, value: string) => { filters.push(`${key}:${value}`); return q; };
   q.in = () => q;
   q.update = () => { write = true; return q; };
@@ -62,10 +62,18 @@ describe('pending cycle feedback reads and review', () => {
     expect(await screen.findByRole('alert')).toBeInTheDocument();
     expect(screen.queryByText(/Nenhum feedback aguardando/)).not.toBeInTheDocument();
   });
+  it('opens NPS history from the dashboard without marking a response reviewed', async () => {
+    mount(); await screen.findByText('Pessoa teste');
+    fireEvent.click(screen.getByRole('button', { name: 'Histórico de NPS' }));
+    expect(await screen.findByRole('dialog', { name: 'Histórico de NPS' })).toBeInTheDocument();
+    expect(await screen.findByText('NPS 8/10')).toBeInTheDocument();
+    expect(api.writes).toHaveLength(0);
+  });
   it('read-only mode performs no reads or mutations', async () => {
     render(<MemoryRouter><PendingFeedbackCard companyId="company-a" readOnly /></MemoryRouter>);
     await act(async () => {});
     expect(api.reads).toEqual([]); expect(api.writes).toEqual([]);
+    expect(screen.getByRole('button', { name: 'Histórico de NPS' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Revisado' })).not.toBeInTheDocument();
   });
   it('ignores a review failure that arrives after switching company', async () => {

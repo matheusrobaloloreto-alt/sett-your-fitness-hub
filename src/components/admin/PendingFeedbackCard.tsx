@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { MessageSquareHeart, Check } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useDashboardSnapshot } from "@/contexts/DashboardSnapshotContext";
+import { NpsHistoryDialog } from "./NpsHistoryDialog";
 
 // Q1/P1 — fecha o loop do feedback de fim de ciclo: lista os que ainda não foram revisados,
 // com ação de abrir o aluno (re-prescrever) ou marcar como revisado.
@@ -13,6 +14,7 @@ export function PendingFeedbackCard({ companyId, routePrefix, readOnly = false }
   const navigate = useNavigate();
   const snapshot = useDashboardSnapshot();
   const [rows, setRows] = useState<any[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [reload, setReload] = useState(0);
@@ -92,10 +94,13 @@ export function PendingFeedbackCard({ companyId, routePrefix, readOnly = false }
   return (
     <Card className="bg-card border-border">
       <CardHeader className="pb-3">
-        <CardTitle className="flex items-center gap-2 text-primary text-lg">
-          <MessageSquareHeart className="h-5 w-5" /> Feedback de ciclo pendente
-          <Badge variant="outline" className="ml-auto">{rows.length}</Badge>
-        </CardTitle>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <CardTitle className="flex items-center gap-2 text-primary text-lg">
+            <MessageSquareHeart className="h-5 w-5" /> Feedback de ciclo pendente
+            <Badge variant="outline" className="ml-auto">{rows.length}</Badge>
+          </CardTitle>
+        <Button variant="outline" size="sm" disabled={!companyId || readOnly} onClick={() => setHistoryOpen(true)} title={readOnly ? "Disponível na visão operacional da empresa" : undefined}>Histórico de NPS</Button>
+        </div>
       </CardHeader>
       <CardContent>
         {error && <div role="alert" className="mb-3 text-sm text-destructive">{error}<Button variant="outline" size="sm" className="ml-2" onClick={() => setReload(value => value + 1)}>Tentar novamente</Button></div>}
@@ -141,6 +146,7 @@ export function PendingFeedbackCard({ companyId, routePrefix, readOnly = false }
           </div>
         )}
       </CardContent>
+      <NpsHistoryDialog companyId={companyId} open={historyOpen && !readOnly} onOpenChange={setHistoryOpen} />
     </Card>
   );
 }
