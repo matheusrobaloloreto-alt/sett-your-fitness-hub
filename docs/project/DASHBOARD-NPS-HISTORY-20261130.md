@@ -21,7 +21,10 @@ Matheus confirmou que o pedido se refere ao Dashboard. A correção adiciona o b
 - ✅ 14 testes focados, incluindo o botão no Dashboard, nota zero, revisados, paginação com inserção concorrente, falha/repetição de leitura, isolamento de empresa e ausência de escritas.
 - ✅ Build de produção.
 - ✅ Navegador local com dados sintéticos: 1440 e 390 px; abrir, paginar e fechar o histórico, sem overflow horizontal.
-- A checagem TypeScript global encontra quatro erros no arquivo inalterado `src/lib/bulkWorkoutWeek.test.ts` (propriedade `weekly_prescription`). Esses erros não foram corrigidos neste escopo. O diagnóstico foi separado da verificação dos novos componentes; o tsconfig oficial não foi alterado nem os testes antigos excluídos dele.
-- ❌ Publicação/homologação autenticada da nova consulta (aguardando): nenhuma alteração remota, migração ou deploy foi realizado para esta correção. Resolver o gate global e validar sobre a versão remota vigente antes de promover.
+- ✅ Os quatro erros de TypeScript foram resolvidos anotando o retorno da fábrica de dados de teste com `WeeklyAwareExercise & { id: number }`. Sem `any`, exclusão de testes ou mudança na lógica de treino. `tsc -p tsconfig.app.json --noEmit` passou com a configuração oficial.
+- ✅ 111 testes relevantes em 13 arquivos: histórico/revisão de feedback, edição em massa, periodização semanal, escopo/snapshot/layout do Dashboard e renovações. Lint dos arquivos alterados e build passaram.
+- ✅ Cache do service worker atualizado de v21 para v22, preservando o fallback existente.
+- ❌ Publicação e conferência autenticada da nova consulta (em andamento): autorizadas pelo Matheus após os testes. Base remota conferida novamente antes da promoção. Nenhuma migração ou mudança de dados é necessária.
+- Antes da publicação: três respostas, uma revisada, checksum `6ea9de3bfbde743dc438730b31bda9ab`. Conferir novamente após consultar o histórico.
 
 Evidências locais: `output/nps-history-1440.png`, `output/nps-history-390.png`; logs `/tmp/nps-history-*.log`. O roteiro de navegador usa apenas nomes e respostas sintéticos. Não há credenciais ou respostas pessoais nos arquivos versionados.

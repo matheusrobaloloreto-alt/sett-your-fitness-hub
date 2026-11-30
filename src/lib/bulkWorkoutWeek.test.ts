@@ -1,9 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { editWorkoutWeek } from './bulkWorkoutWeek';
-import { initializeNewWeeklyWorkoutDraft } from './weeklyStrengthPeriodization';
+import { initializeNewWeeklyWorkoutDraft, type WeeklyAwareExercise } from './weeklyStrengthPeriodization';
 
 describe('bulk editing one workout week', () => {
-  const draft = () => initializeNewWeeklyWorkoutDraft([{ exercises: [1,2].map(id => ({
+  const draft = (): (WeeklyAwareExercise & { id: number })[] => initializeNewWeeklyWorkoutDraft([{ exercises: [1,2].map(id => ({
     id, sets:'3', reps:'12', rest:'60s', notes:'preservar', method:null,
     group_id:'group', tempo:'3010', set_types:['normal','normal','falha'],
   })) }])[0].exercises;
