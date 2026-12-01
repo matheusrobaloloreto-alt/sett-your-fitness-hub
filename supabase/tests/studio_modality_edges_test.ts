@@ -45,6 +45,11 @@ Deno.test("Studio modality edges stage all sports and nutrition, edit drafts, an
       case "is_company_staff": return Response.json(staff);
       case "service_company_feature_allowed": return Response.json(true);
       case "students": return Response.json(url.searchParams.has("user_id") ? [] : [{ id: studentId, company_id: companyId }]);
+      // Effective intake reads were added after this adapter: model a genuinely
+      // unanswered intake, including the converted-lead fallback, without network.
+      case "student_anamneses":
+      case "intercycle_anamneses":
+      case "leads":
       case "company_ai_config": return Response.json([]);
       case "training_cycles": return Response.json([{
         id: cycleId, student_id: studentId, company_id: companyId, cycle_number: 1,

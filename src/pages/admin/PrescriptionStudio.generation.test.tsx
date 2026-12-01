@@ -48,6 +48,11 @@ function queryFor(table: string) {
     switch (table) {
       case "students": data = [{ id: "student", full_name: "Aluno QA" }]; break;
       case "student_anamneses": data = { id: "anamnese", notes, wants_strength: true }; break;
+      case "functional_assessments":
+        expect(filters.get("student_id")).toBe("student");
+        expect(filters.get("company_id")).toBe("company");
+        expect(filters.get("status")).toBe("completed");
+        break;
       case "enrollments": data = [enrollment]; break;
       case "training_cycles": data = [cycle]; break;
       case "prescription_bundles":

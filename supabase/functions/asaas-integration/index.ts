@@ -2,7 +2,7 @@ import { uniquePrimaryCardCharge } from "../_shared/asaas-installment-webhook.ts
 import { asaasPaymentStatus } from "../_shared/asaas-payment-status.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { businessDateYmd } from "../_shared/business-date.ts";
-import { effectiveBillingCountryCode, supportsAsaasBilling } from "../_shared/fiscal-registration.ts";
+import { effectiveBillingCountryCode, supportsAsaasBilling, foreignAsaasBillingProfile, ForeignBillingError, foreignPayerIdentitySnapshot } from "../_shared/fiscal-registration.ts";
 import { assertInstallmentCountAllowed } from "../_shared/payment-installments.ts";
 import { getCompanyProductSettings, type SettingsReadClient } from "../_shared/company-product-settings.ts";
 import { requireCompanyFeature } from "../_shared/company-feature-entitlements.ts";
@@ -240,9 +240,13 @@ async function createCustomer(body: any) {
   // Check if student already has asaas_customer_id
   const { data: student } = await supabaseAdmin
     .from("students")
-    .select("asaas_customer_id")
+    .select("asaas_customer_id, country_code, billing_country_code")
     .eq("id", studentId)
     .single();
+
+  if (student && !supportsAsaasBilling(effectiveBillingCountryCode(student))) {
+    throw new HttpError(422, "Use o checkout internacional para cadastrar ou conciliar este pagador estrangeiro.");
+  }
 
   if (student?.asaas_customer_id) {
     return { customerId: student.asaas_customer_id };
@@ -275,15 +279,107 @@ async function createCustomer(body: any) {
   return { customerId: customer.id };
 }
 
+// Customer outcomes remain reserved even when provider creation or its local ACK is uncertain.
+class ForeignCustomerReconciliationError extends HttpError {
+  constructor(message: string) { super(409, message); }
+}
+
+async function requireForeignPayerIdentityGuard() {
+  const { data, error } = await supabaseAdmin.rpc("foreign_payer_identity_guard_ready");
+  if (error || data !== true) throw new HttpError(503, "Proteção de identidade fiscal indisponível. Nenhuma operação do provedor foi iniciada.");
+}
+
+async function ensureForeignCustomer(studentId: string, student: any, profile: ReturnType<typeof foreignAsaasBillingProfile>) {
+  await requireForeignPayerIdentityGuard();
+  const reference = `sett-foreign:${student.company_id}:${studentId}`;
+  const snapshot = foreignPayerIdentitySnapshot(student);
+  if (!Number.isSafeInteger(student.billing_identity_revision) || student.billing_identity_revision < 0) {
+    throw new ForeignCustomerReconciliationError("Revisão fiscal indisponível. Atualize o schema antes de habilitar este checkout.");
+  }
+  const reservationPayload = { payer_snapshot: snapshot, payer_revision: student.billing_identity_revision };
+  // The INSERT trigger locks the same student row as profile UPDATE/DELETE and
+  // validates this revision+identity before the provider GET or POST can begin.
+  const { data: reserved, error: claimError } = await supabaseAdmin.from("student_funnel_events").insert({
+    student_id: studentId, company_id: student.company_id,
+    event_type: "asaas_foreign_customer_creation", event_key: reference,
+    status: "processing", payload: reservationPayload,
+  }).select("id, payload").maybeSingle();
+  if (claimError && claimError.code !== "23505") {
+    throw new ForeignCustomerReconciliationError("Não foi possível reservar esta revisão do pagador. Atualize o cadastro e concilie a tentativa anterior.");
+  }
+  let claim = reserved;
+  if (claimError) {
+    const { data, error } = await supabaseAdmin.from("student_funnel_events")
+      .select("id, payload").eq("student_id", studentId).eq("company_id", student.company_id)
+      .eq("event_key", reference).maybeSingle();
+    if (error || !data) throw new ForeignCustomerReconciliationError("Reserva do pagador pendente de conciliação.");
+    claim = data;
+  }
+  if (!claim?.id || !claim.payload?.payer_snapshot
+    || Object.keys(snapshot).some(key => claim.payload.payer_snapshot[key] !== snapshot[key])) {
+    throw new ForeignCustomerReconciliationError("A identidade reservada do pagador diverge do cadastro. Concilie antes de continuar.");
+  }
+  let customer;
+  if (student.asaas_customer_id) {
+    customer = await asaasFetch(`/customers/${student.asaas_customer_id}`);
+  } else {
+    const result = await asaasFetch(`/customers?externalReference=${encodeURIComponent(reference)}&limit=2&offset=0`);
+    const matches = Array.isArray(result.data) ? result.data : [];
+    if (matches.length > 1 || result.hasMore) throw new ForeignCustomerReconciliationError("Pagador estrangeiro duplicado; concilie o cadastro antes de continuar.");
+    customer = matches[0];
+    if (!customer) {
+      // Only the caller that CREATED the claim may issue the initial POST.
+      // Existing claims can recover via GET, never recreate an uncertain customer.
+      if (claimError) throw new ForeignCustomerReconciliationError("O cadastro do pagador estrangeiro está sendo conciliado. Aguarde a confirmação antes de tentar novamente.");
+      customer = await asaasFetch("/customers", {
+        method: "POST", body: JSON.stringify({ ...profile, externalReference: reference }),
+      });
+    }
+  }
+  // Persist the observed provider receipt BEFORE validating/binding it. A stale
+  // revision, deleted/moved row or mismatching customer must not lose this ID.
+  if (customer?.id) {
+    if (claim.payload.observed_customer_id && claim.payload.observed_customer_id !== customer.id) {
+      throw new ForeignCustomerReconciliationError("Outro customer já foi observado para esta reserva. Conciliação necessária.");
+    }
+    const { data: receipt, error } = await supabaseAdmin.from("student_funnel_events")
+      .update({ payload: { ...claim.payload, observed_customer_id: customer.id } })
+      .eq("id", claim.id).eq("student_id", studentId).eq("company_id", student.company_id)
+      .select("id").maybeSingle();
+    if (error || !receipt) throw new ForeignCustomerReconciliationError("Customer observado; recibo local pendente de conciliação. Não recrie o cadastro.");
+  }
+  if (!customer?.id || customer.foreignCustomer !== true || customer.externalReference !== reference
+    || customer.name !== profile.name || customer.email?.toLowerCase() !== profile.email.toLowerCase()) {
+    throw new ForeignCustomerReconciliationError("O pagador Asaas existente diverge do cadastro estrangeiro. Concilie a identidade antes de continuar.");
+  }
+  // An acknowledged, revision-conditional row is mandatory before POST /payments.
+  // The database claim guard keeps payer/tenant/delete changes fenced after ACK.
+  let binding = supabaseAdmin.from("students").update({ asaas_customer_id: customer.id })
+    .eq("id", studentId).eq("company_id", student.company_id);
+  binding = binding.eq("billing_identity_revision", student.billing_identity_revision);
+  binding = student.asaas_customer_id ? binding.eq("asaas_customer_id", student.asaas_customer_id) : binding.is("asaas_customer_id", null);
+  for (const [key, value] of Object.entries(snapshot)) binding = value === null ? binding.is(key, null) : binding.eq(key, value);
+  const { data: saved, error } = await binding.select("id, company_id, asaas_customer_id").maybeSingle();
+  if (error || !saved || saved.id !== studentId || saved.company_id !== student.company_id || saved.asaas_customer_id !== customer.id) {
+    throw new ForeignCustomerReconciliationError("Customer observado; revisão ou vínculo local mudou. Concilie a tentativa sem recriar o cadastro.");
+  }
+  student.asaas_customer_id = saved.asaas_customer_id;
+  await completeFunnelEvent(supabaseAdmin, studentId, reference, "completed");
+}
+
 async function updateCustomer(body: any) {
   const { studentId, name, email, cpfCnpj, mobilePhone, postalCode, address, addressNumber, province } = body;
   if (!studentId) throw new Error("studentId é obrigatório");
 
   const { data: student } = await supabaseAdmin
     .from("students")
-    .select("asaas_customer_id")
+    .select("asaas_customer_id, country_code, billing_country_code")
     .eq("id", studentId)
     .single();
+
+  if (student && !supportsAsaasBilling(effectiveBillingCountryCode(student))) {
+    throw new HttpError(422, "Use o checkout internacional para cadastrar ou conciliar este pagador estrangeiro.");
+  }
 
   if (!student?.asaas_customer_id) {
     throw new Error("Cliente Asaas não encontrado para este aluno.");
@@ -439,29 +535,51 @@ async function applyExistingPaymentLifecycle(
   );
 }
 
-async function createPayment(body: any) {
+async function assertPaymentPayerScope(providerPayment: any, student: any, foreign: boolean) {
+  // Country changes must never replay an invoice belonging to the previous payer.
+  if (!providerPayment.customer || providerPayment.customer !== student.asaas_customer_id) {
+    throw new HttpError(409, "O pagador da cobrança anterior mudou. Concilie a cobrança antes de continuar.");
+  }
+  const customer = await asaasFetch(`/customers/${providerPayment.customer}`);
+  if ((customer.foreignCustomer === true) !== foreign) {
+    throw new HttpError(409, "O país fiscal da cobrança anterior mudou. Concilie a cobrança antes de continuar.");
+  }
+  if (foreign) {
+    const profile = foreignAsaasBillingProfile(student, Deno.env.get("ASAAS_FOREIGN_CUSTOMERS_ENABLED"), requireAsaasApiConfig().environment);
+    if (customer.externalReference !== `sett-foreign:${student.company_id}:${student.id}`
+      || customer.name !== profile.name || customer.email?.toLowerCase() !== profile.email.toLowerCase()) {
+      throw new HttpError(409, "A identidade do pagador da cobrança anterior mudou. Concilie a cobrança antes de continuar.");
+    }
+  }
+}
+
+async function createPayment(body: any, foreignHosted = false) {
+  if (foreignHosted) await requireForeignPayerIdentityGuard();
   const { studentId, billingType, dueDate, description, planId } = body;
   if (!studentId || !billingType) {
     throw new Error("studentId e billingType são obrigatórios");
   }
-  if (body.checkoutToken && billingType !== "PIX") {
-    throw new HttpError(400, "O link público aceita somente Pix nesta operação.");
+  if (!foreignHosted && body.checkoutToken && billingType !== "PIX") {
+    throw new HttpError(400, "O link público aceita somente de pagamento nesta operação.");
   }
-  if (!["PIX", "BOLETO", "UNDEFINED"].includes(billingType)) {
+  if (!(foreignHosted ? ["CREDIT_CARD"] : ["PIX", "BOLETO", "UNDEFINED"]).includes(billingType)) {
     throw new HttpError(400, "Forma de pagamento inválida.");
   }
 
   // Get customer id
   const { data: student } = await supabaseAdmin
     .from("students")
-    .select("asaas_customer_id, company_id, selected_plan_id, full_name, email, cpf, phone, whatsapp, cep, address, address_number, neighborhood, city, state, country_code, billing_country_code, billing_name, billing_email, billing_cpf_cnpj, billing_postal_code, billing_address, billing_address_number, billing_neighborhood, billing_phone")
+    .select("asaas_customer_id, company_id, selected_plan_id, full_name, email, cpf, phone, whatsapp, cep, address, address_number, neighborhood, city, state, country_code, billing_country_code, billing_name, billing_email, billing_cpf_cnpj, billing_postal_code, billing_address, billing_address_number, billing_neighborhood, billing_phone, billing_document_type, billing_document_number, billing_city, billing_state, billing_identity_revision")
     .eq("id", studentId)
     .single();
 
   if (!student) {
     throw new Error("Aluno não encontrado.");
   }
-  const billingProfile = resolveBrazilianBillingProfile(student);
+  if (body.companyId && student.company_id !== body.companyId) throw new HttpError(403, "Forbidden: student/company mismatch.");
+  const billingProfile = foreignHosted
+    ? foreignAsaasBillingProfile(student, Deno.env.get("ASAAS_FOREIGN_CUSTOMERS_ENABLED"), requireAsaasApiConfig().environment, body)
+    : resolveBrazilianBillingProfile(student);
 
   // SECURITY: amount comes from the plan in the DB, never from the client body.
   const plan = await resolvePlanPrice(student, planId);
@@ -470,10 +588,10 @@ async function createPayment(body: any) {
   const checkoutRequestKey = body.checkoutToken
     ? (body.renewalOfEnrollmentId
       ? `checkout:${body.checkoutToken}:renewal`
-      : `checkout:${body.checkoutToken}:plan:${plan.id}:${billingType}`)
+      : `checkout:${body.checkoutToken}:plan:${plan.id}:${billingType}${foreignHosted ? ":1" : ""}`)
     : null;
 
-  // A retry in the same checkout/day must not create another Pix charge.
+  // A retry in the same checkout/day must not create another de pagamento charge.
   if (checkoutRequestKey) {
     const { data: existingPayment, error: existingError } = await supabaseAdmin
       .from("payments")
@@ -489,6 +607,7 @@ async function createPayment(body: any) {
     if (existingPayment?.asaas_payment_id) {
       assertExistingPaymentScope(existingPayment, studentId, student.company_id);
       const providerPayment = await asaasFetch(`/payments/${existingPayment.asaas_payment_id}`);
+      await assertPaymentPayerScope(providerPayment, { ...student, id: studentId }, foreignHosted);
       const { data: savedPayment, error: updateError } = await supabaseAdmin
         .from("payments")
         .update({
@@ -501,7 +620,8 @@ async function createPayment(body: any) {
         .select("status")
         .single();
       if (updateError) throw new HttpError(500, "Cobrança confirmada no provedor, mas pendente de conciliação local.");
-      if (savedPayment.status === "PENDING" || PAID_PAYMENT_STATUSES.has(savedPayment.status)) {
+      if (savedPayment.status === "PENDING" || PAID_PAYMENT_STATUSES.has(savedPayment.status)
+        || (foreignHosted && ["AWAITING_RISK_ANALYSIS", "AUTHORIZED"].includes(savedPayment.status))) {
         await applyExistingPaymentLifecycle(
           existingPayment,
           { ...providerPayment, status: savedPayment.status },
@@ -516,7 +636,7 @@ async function createPayment(body: any) {
           reused: true,
         };
       }
-      if (body.renewalOfEnrollmentId) {
+      if (foreignHosted || body.renewalOfEnrollmentId) {
         throw new HttpError(409, "A cobrança de renovação precisa ser revisada pela equipe antes de uma nova tentativa.");
       }
       const { error: releaseError } = await supabaseAdmin
@@ -524,7 +644,7 @@ async function createPayment(body: any) {
         .update({ checkout_request_key: null })
         .eq("id", existingPayment.id)
         .eq("company_id", student.company_id);
-      if (releaseError) throw new HttpError(500, "Falha ao liberar uma nova tentativa Pix.");
+      if (releaseError) throw new HttpError(500, "Falha ao liberar uma nova tentativa de pagamento.");
     } else if (existingPayment) {
       assertExistingPaymentScope(existingPayment, studentId, student.company_id);
       const reconciliation = await asaasFetch(
@@ -532,6 +652,7 @@ async function createPayment(body: any) {
       );
       const reconciled = Array.isArray(reconciliation?.data) ? reconciliation.data[0] : null;
       if (reconciled?.id) {
+        await assertPaymentPayerScope(reconciled, { ...student, id: studentId }, foreignHosted);
         const { data: savedPayment, error: updateError } = await supabaseAdmin.from("payments").update({
           asaas_payment_id: reconciled.id,
           status: asaasPaymentStatus(reconciled) || existingPayment.status,
@@ -553,6 +674,7 @@ async function createPayment(body: any) {
           reconciled: true,
         };
       }
+      if (foreignHosted) throw new HttpError(409, "A cobrança internacional anterior ainda está sendo conciliada.");
       throw new HttpError(409, "A cobrança Pix anterior ainda está sendo conciliada.");
     }
   }
@@ -562,7 +684,7 @@ async function createPayment(body: any) {
   }
 
   // Auto-create Asaas customer if missing
-  if (!student.asaas_customer_id) {
+  if (!foreignHosted && !student.asaas_customer_id) {
     console.log(`[PAYMENT] Auto-creating Asaas customer for student ${studentId}`);
     const { customerId } = await createCustomer({
       studentId,
@@ -571,7 +693,7 @@ async function createPayment(body: any) {
       state: student.state || undefined,
     });
     student.asaas_customer_id = customerId;
-  } else {
+  } else if (!foreignHosted) {
     await updateCustomer({
       studentId,
       ...billingProfile,
@@ -597,12 +719,21 @@ async function createPayment(body: any) {
     plan_duration_weeks_snapshot: plan.duration_weeks,
   }).select("id").single();
   if (orderError || !localOrder) {
-    if (orderError?.code === "23505") throw new HttpError(409, "A cobrança Pix já está em processamento.");
-    throw new HttpError(500, "Falha ao preparar cobrança Pix.");
+    if (orderError?.code === "23505") throw new HttpError(409, "A cobrança de pagamento já está em processamento.");
+    throw new HttpError(500, "Falha ao preparar cobrança de pagamento.");
   }
 
   let payment: any;
   try {
+    // Reserve the unique local order BEFORE any foreign customer side effect.
+    if (foreignHosted) {
+      await ensureForeignCustomer(studentId, student, billingProfile as ReturnType<typeof foreignAsaasBillingProfile>);
+      const { data: linkedOrder, error: customerLinkError } = await supabaseAdmin.from("payments")
+        .update({ asaas_customer_id: student.asaas_customer_id }).eq("id", localOrder.id)
+        .eq("company_id", student.company_id).eq("student_id", studentId)
+        .select("id").maybeSingle();
+      if (customerLinkError || !linkedOrder) throw new ForeignCustomerReconciliationError("Falha ao confirmar o vínculo do pagador com a cobrança local.");
+    }
     payment = await asaasFetch("/payments", {
       method: "POST",
       body: JSON.stringify({
@@ -615,7 +746,8 @@ async function createPayment(body: any) {
       }),
     });
   } catch (error) {
-    const isDefinitiveFailure = error instanceof HttpError && error.status < 500;
+    const isDefinitiveFailure = error instanceof HttpError && error.status < 500
+      && !(error instanceof ForeignCustomerReconciliationError);
     await supabaseAdmin.from("payments").update({
       status: isDefinitiveFailure ? "FAILED" : "RECONCILIATION_PENDING",
       checkout_request_key: isDefinitiveFailure ? null : checkoutRequestKey,
@@ -630,7 +762,7 @@ async function createPayment(body: any) {
     asaas_invoice_url: payment.invoiceUrl || null,
     invoice_url: payment.invoiceUrl || null,
   }).eq("id", localOrder.id).select("status").single();
-  if (updateError) throw new HttpError(500, "Cobrança Pix criada, mas pendente de conciliação local.");
+  if (updateError) throw new HttpError(500, "Cobrança de pagamento criada, mas pendente de conciliação local.");
 
   // Ativar aluno automaticamente se pagamento já confirmado
   if (PAID_PAYMENT_STATUSES.has(savedPayment.status)) {
@@ -647,6 +779,12 @@ async function createPayment(body: any) {
 async function getPixQrCode(body: any) {
   const { paymentId } = body;
   if (!paymentId) throw new Error("paymentId é obrigatório");
+
+  const { data: localPayment, error: paymentError } = await supabaseAdmin.from("payments")
+    .select("billing_type").eq("asaas_payment_id", paymentId).maybeSingle();
+  if (paymentError || !localPayment || localPayment.billing_type !== "PIX") {
+    throw new HttpError(422, "Esta cobrança não permite pagamento via Pix.");
+  }
 
   const data = await asaasFetch(`/payments/${paymentId}/pixQrCode`);
   if (!data?.encodedImage || !data?.payload) {
@@ -721,6 +859,7 @@ async function createCardPayment(body: any) {
     if (existingPayment?.asaas_payment_id) {
       assertExistingPaymentScope(existingPayment, studentId, student.company_id);
       const providerPayment = await asaasFetch(`/payments/${existingPayment.asaas_payment_id}`);
+      await assertPaymentPayerScope(providerPayment, { ...student, id: studentId }, false);
       const { data: savedPayment, error: updateError } = await supabaseAdmin.from("payments").update({
         status: asaasPaymentStatus(providerPayment) || existingPayment.status,
         invoice_url: providerPayment.invoiceUrl || existingPayment.invoice_url,
@@ -751,6 +890,7 @@ async function createCardPayment(body: any) {
         ? uniquePrimaryCardCharge<any>(reconciliation.data, externalReference, student.asaas_customer_id, allowedInstallmentCount)
         : null;
       if (reconciled?.id) {
+        await assertPaymentPayerScope(reconciled, { ...student, id: studentId }, false);
         const { data: savedPayment, error: updateError } = await supabaseAdmin.from("payments").update({
           asaas_payment_id: reconciled.id,
           status: asaasPaymentStatus(reconciled) || existingPayment.status,
@@ -863,7 +1003,8 @@ async function createCardPayment(body: any) {
       body: JSON.stringify(paymentPayload),
     });
   } catch (error) {
-    const isDefinitiveFailure = error instanceof HttpError && error.status < 500;
+    const isDefinitiveFailure = error instanceof HttpError && error.status < 500
+      && !(error instanceof ForeignCustomerReconciliationError);
     await supabaseAdmin.from("payments").update({
       status: isDefinitiveFailure ? "FAILED" : "RECONCILIATION_PENDING",
       checkout_request_key: isDefinitiveFailure ? null : checkoutRequestKey,
@@ -1111,6 +1252,15 @@ async function getPaymentStatus(body: any) {
   const { paymentId } = body;
   if (!paymentId) throw new Error("paymentId é obrigatório");
 
+  const { data: paymentScope, error: scopeError } = await supabaseAdmin.from("payments")
+    .select("student_id, company_id").eq("asaas_payment_id", paymentId).eq("company_id", body.companyId).maybeSingle();
+  if (scopeError || !paymentScope || (body.studentId && body.studentId !== paymentScope.student_id)) {
+    throw new HttpError(503, "Não foi possível conferir o escopo local da cobrança.");
+  }
+  const { data: payer, error: payerError } = await supabaseAdmin.from("students")
+    .select("country_code, billing_country_code").eq("id", paymentScope.student_id).eq("company_id", paymentScope.company_id).maybeSingle();
+  if (payerError || !payer) throw new HttpError(503, "Não foi possível conferir o pagador da cobrança.");
+  if (!supportsAsaasBilling(effectiveBillingCountryCode(payer))) await requireForeignPayerIdentityGuard();
   const payment = await asaasFetch(`/payments/${paymentId}`);
 
   // Update local payment status + installment count if available
@@ -1584,7 +1734,7 @@ Deno.serve(async (req) => {
       "sync-payments",
       "financial-installment-snapshot",
     ]);
-    const checkoutActions = new Set(["create-payment", "get-pix-qrcode", "create-card-payment", "get-payment-status"]);
+    const checkoutActions = new Set(["create-payment", "create-foreign-card-payment", "get-pix-qrcode", "create-card-payment", "get-payment-status"]);
     if (adminActions.has(action)) {
       const tenant = await requireAdminTenant(req, body);
       body.companyId = body.companyId || tenant.companyId;
@@ -1613,6 +1763,10 @@ Deno.serve(async (req) => {
         break;
       case "create-payment":
         result = await createPayment(body);
+        break;
+      case "create-foreign-card-payment":
+        // Do not allow request fields to alter the provider method or add card data.
+        result = await createPayment({ ...body, billingType: body.billingType ?? "CREDIT_CARD" }, true);
         break;
       case "get-pix-qrcode":
         result = await getPixQrCode(body);
@@ -1643,12 +1797,12 @@ Deno.serve(async (req) => {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (error) {
-    console.error("Edge function error:", error);
+    console.error("Edge function error", { status: error instanceof HttpError || error instanceof ForeignBillingError ? error.status : 400 });
     const message = error instanceof Error ? error.message : "Erro interno";
     return new Response(
-      JSON.stringify({ error: message }),
+      JSON.stringify({ error: message, ...(error instanceof ForeignBillingError ? { code: error.code } : {}) }),
       {
-        status: error instanceof HttpError || error instanceof FeatureHttpError ? error.status : 400,
+        status: error instanceof HttpError || error instanceof FeatureHttpError || error instanceof ForeignBillingError ? error.status : 400,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       }
     );

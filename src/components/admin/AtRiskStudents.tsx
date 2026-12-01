@@ -92,7 +92,7 @@ export function AtRiskStudents({ readOnly = false, routePrefix = "admin" }: { re
         supabase.from("training_cycles").select("id, enrollment_id, student_id, company_id, cycle_number, start_date, end_date, status, superseded_by_cycle_id, prescription_cleared_at, prescribed_offline_at").in("student_id", ids).eq("company_id", effectiveCompanyId),
         // Dor relatada na anamnese (moderada/severa entra no semáforo do professor).
         (supabase as any).from("student_body_limitations").select("student_id, region, severity").in("student_id", ids).in("severity", ["moderada", "severa"]),
-        (supabase as any).from("functional_assessments").select("student_id, created_at").in("student_id", ids).order("created_at", { ascending: false }),
+        (supabase as any).from("functional_assessments").select("student_id, created_at").eq("status", "completed").in("student_id", ids).order("created_at", { ascending: false }),
         supabase.from("enrollments").select("id, student_id, company_id, status, start_date, end_date, training_start_date, created_at, plans(duration_days, duration_weeks, cycle_duration_days)").in("student_id", ids).eq("company_id", effectiveCompanyId),
       ]);
       if (results.some(result => result.error)) throw new Error('Risk inputs unavailable');

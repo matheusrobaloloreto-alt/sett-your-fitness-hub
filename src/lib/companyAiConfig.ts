@@ -67,14 +67,56 @@ export async function fetchCompanyAiConfig(companyId: string | null | undefined)
   return { ...DEFAULT_AI_CONFIG, ...publicIdentity };
 }
 
+// Keep the public identity fallback separate from the editable administrative snapshot.
+export type CompanyAiConfigSnapshot = {
+  companyId: string;
+  config: CompanyAiConfig & { bnito_whatsapp_enabled: boolean };
+  row: { id: string; updated_at: string } | null;
+};
+const editableColumns = Object.keys(DEFAULT_AI_CONFIG).join(',') + ',bnito_whatsapp_enabled,id,updated_at';
+
+export async function fetchCompanyAiConfigForEditing(companyId: string): Promise<CompanyAiConfigSnapshot> {
+  if (!companyId) throw new Error('Empresa não identificada.');
+  const { data, error } = await supabase.from('company_ai_config').select(editableColumns)
+    .eq('company_id', companyId).maybeSingle();
+  if (error) throw new Error('Não foi possível carregar a configuração. Recarregue antes de editar.');
+  const row = data as unknown as (CompanyAiConfigSnapshot['config'] & { id: string; updated_at: string }) | null;
+  if (row && (!row.id || !row.updated_at)) throw new Error('Não foi possível confirmar a versão da configuração.');
+  return {
+    companyId,
+    config: { ...DEFAULT_AI_CONFIG, ...row, bnito_whatsapp_enabled: row?.bnito_whatsapp_enabled === true },
+    row: row ? { id: row.id, updated_at: row.updated_at } : null,
+  };
+}
+
 export async function saveCompanyAiConfig(
   companyId: string,
-  patch: Partial<CompanyAiConfig>,
-): Promise<{ error: string | null }> {
-  const { error } = await (supabase as any)
-    .from("company_ai_config")
-    .upsert({ company_id: companyId, ...patch }, { onConflict: "company_id" });
-  return { error: error?.message ?? null };
+  patch: Partial<CompanyAiConfig> & { bnito_whatsapp_enabled?: boolean },
+  snapshot?: CompanyAiConfigSnapshot,
+): Promise<{ error: string | null; snapshot?: CompanyAiConfigSnapshot }> {
+  if (!snapshot || snapshot.companyId !== companyId) return { error: 'Recarregue a configuração antes de salvar.' };
+  // Updating an existing row is atomic: the database's existing updated_at trigger
+  // changes the revision. An absent row uses INSERT, never UPSERT over a concurrent creator.
+  try {
+    let query;
+    if (snapshot.row) {
+      query = supabase.from('company_ai_config').update(patch).eq('company_id', companyId)
+        .eq('id', snapshot.row.id).eq('updated_at', snapshot.row.updated_at);
+    } else {
+      query = supabase.from('company_ai_config').insert({ company_id: companyId, ...patch });
+    }
+    const { data, error } = await query.select(editableColumns).maybeSingle();
+    if (error || !data) return { error: error?.code === '23505' || !error
+      ? 'Outra pessoa alterou esta configuração. Seu rascunho foi mantido. Recarregue antes de reaplicar.'
+      : 'Não foi possível confirmar o salvamento. Seu rascunho foi mantido; recarregue antes de tentar novamente.' };
+    const confirmed = data as unknown as CompanyAiConfigSnapshot['config'] & { id: string; updated_at: string };
+    if (!confirmed.id || !confirmed.updated_at || Object.entries(patch).some(([key, value]) => confirmed[key as keyof typeof confirmed] !== value)) {
+      return { error: 'Não foi possível confirmar o salvamento. Recarregue antes de tentar novamente.' };
+    }
+    return { error: null, snapshot: { companyId, config: confirmed, row: { id: confirmed.id, updated_at: confirmed.updated_at } } };
+  } catch {
+    return { error: 'Não foi possível confirmar o salvamento. Seu rascunho foi mantido; recarregue antes de tentar novamente.' };
+  }
 }
 
 /** Hook React: carrega a config da empresa (com fallback BN). */

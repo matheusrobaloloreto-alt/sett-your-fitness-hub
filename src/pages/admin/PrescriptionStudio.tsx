@@ -498,7 +498,7 @@ export default function PrescriptionStudio({ embeddedStudentId, initialTab }: Pr
         if (active) setAnamneseLoading(false);
       }
       const { data: assess } = await db.from("functional_assessments")
-        .select("id, assessment_json, report_text, created_at").eq("student_id", studentId)
+        .select("id, assessment_json, report_text, created_at").eq("student_id", studentId).eq("status", "completed").eq("company_id", companyId)
         .order("created_at", { ascending: false }).limit(1).maybeSingle();
       if (!active) return;
       setAssessment(assess);

@@ -193,7 +193,7 @@ export default function UnifiedPrescriber({ embeddedStudentId }: UnifiedPrescrib
         setAnamnese(DEFAULT_ANAMNESE);
       }
       const { data: assess } = await supabase.from("functional_assessments")
-        .select("id, assessment_json, report_text, created_at")
+        .select("id, assessment_json, report_text, created_at").eq("status", "completed")
         .eq("student_id", studentId)
         .order("created_at", { ascending: false })
         .limit(1).maybeSingle();
@@ -356,7 +356,7 @@ export default function UnifiedPrescriber({ embeddedStudentId }: UnifiedPrescrib
       const effectiveAnamnesis = await resolveStudioAnamnesis({ studentId, companyId });
 
       const { data: latestAssessment } = await supabase
-        .from("functional_assessments").select("id, assessment_json, report_text, created_at")
+        .from("functional_assessments").select("id, assessment_json, report_text, created_at").eq("status", "completed")
         .eq("student_id", studentId).order("created_at", { ascending: false })
         .limit(1).maybeSingle();
       const assessmentJson = latestAssessment?.assessment_json;

@@ -60,7 +60,13 @@ test("student Benito persists and reclamps after viewport resize without opening
   await expect(button).toHaveAttribute("data-drag-y", beforeReload.y!);
 
   await page.setViewportSize({ width: 320, height: 568 });
-  await page.waitForTimeout(50);
+  // Resize reclamping is scheduled through animation frames; wait for the
+  // geometry rather than assuming a loaded machine paints within 50 ms.
+  await expect.poll(async () => {
+    const bounds = await button.boundingBox();
+    return Boolean(bounds && bounds.x >= 7 && bounds.y >= 7
+      && bounds.x + bounds.width <= 313 && bounds.y + bounds.height <= 561);
+  }).toBe(true);
   const resized = await button.boundingBox();
   expect(resized).toBeTruthy();
   expect(resized!.x).toBeGreaterThanOrEqual(7);

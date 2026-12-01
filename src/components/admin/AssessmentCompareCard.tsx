@@ -27,7 +27,7 @@ export function AssessmentCompareCard({ studentId }: { studentId: string }) {
   useEffect(() => {
     let alive = true;
     (supabase as any).from("functional_assessments")
-      .select("id, created_at, assessment_json")
+      .select("id, created_at, assessment_json").eq("status", "completed")
       .eq("student_id", studentId)
       .order("created_at", { ascending: false }).limit(2)
       .then(({ data }: any) => {

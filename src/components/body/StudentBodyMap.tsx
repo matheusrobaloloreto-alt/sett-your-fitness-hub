@@ -55,7 +55,7 @@ export function StudentBodyMap({ studentId, headingAction }: { studentId: string
     setManual(m);
 
     const { data: a } = await supabase
-      .from("functional_assessments").select("assessment_json")
+      .from("functional_assessments").select("assessment_json").eq("status", "completed")
       .eq("student_id", studentId).order("created_at", { ascending: false }).limit(1).maybeSingle();
     let regs: Merged[] = [];
     try {

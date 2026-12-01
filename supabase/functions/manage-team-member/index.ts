@@ -62,7 +62,6 @@ Deno.serve(async (req) => {
     const { action } = body;
 
     const isMaster = roles.includes("master");
-    const isAdmin = roles.includes("admin");
 
     // Resolve caller's company once. Admins are ALWAYS scoped to their own company —
     // body.company_id is ignored for admins. Only master may target another company.
@@ -88,18 +87,30 @@ Deno.serve(async (req) => {
       await requireCompanyFeature(adminClient, featureCompanyId || "", "hasTeam");
     }
 
-    // Helper: ensure a target user belongs to the caller's company (admins only).
-    // Master bypasses. Returns true if allowed.
-    const assertSameCompany = async (targetUserId: string): Promise<boolean> => {
-      if (isMaster) return true;
-      if (!callerCompanyId) return false;
-      const { data: m } = await adminClient
+    const requireCredentialUpdateAccess = async (targetUserId: string) => {
+      if (isMaster) return;
+      const forbidden = "Forbidden: target user is not in your company";
+      if (!callerCompanyId) throw new HttpError(403, forbidden);
+
+      const { data: membership, error: membershipError } = await adminClient
         .from("company_members")
         .select("company_id")
         .eq("user_id", targetUserId)
         .eq("company_id", callerCompanyId)
         .maybeSingle();
-      return !!m;
+      if (membershipError) throw new HttpError(503, "Não foi possível validar o vínculo do usuário.");
+      if (!membership) throw new HttpError(403, forbidden);
+
+      const { data: targetIsMaster, error: targetRoleError } = await adminClient.rpc("has_role", {
+        _user_id: targetUserId,
+        _role: "master",
+      });
+      if (targetRoleError || typeof targetIsMaster !== "boolean") {
+        throw new HttpError(503, "Não foi possível validar as permissões da conta.");
+      }
+      if (targetIsMaster) {
+        throw new HttpError(403, "Somente uma conta master pode alterar as credenciais de outra conta master.");
+      }
     };
 
     if (action === "list-members") {
@@ -192,96 +203,67 @@ Deno.serve(async (req) => {
     }
 
     if (action === "create") {
-      const { full_name, email, password, role, company_id: requestCompanyId } = body;
+      const { full_name, email, password, role } = body;
+      const normalizedEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
 
-      if (!full_name || !email || !password || !role) {
-        return new Response(JSON.stringify({ error: "Missing required fields" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
+      if (!full_name || !normalizedEmail || !password || !role) {
+        throw new HttpError(400, "Missing required fields");
       }
 
       const validRoles = ["admin", "coordinator", "trainer"];
       if (!validRoles.includes(role)) {
-        return new Response(JSON.stringify({ error: "Invalid role" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
+        throw new HttpError(400, "Invalid role");
       }
 
-      // Try to create user
-      let userId: string;
+      // The feature check above already used this same tenant.
+      if (!featureCompanyId) {
+        throw new HttpError(400, "Não foi possível determinar a empresa de destino");
+      }
+
+      const pendingMessage = "Não foi possível confirmar o cadastro. Confira a equipe e, se o membro não aparecer, solicite a revisão da conta.";
+      // Auth enforces email uniqueness, including simultaneous requests.
+      // An existing account must never be modified as part of creation.
       const { data: newUser, error: createError } = await adminClient.auth.admin.createUser({
-        email,
+        email: normalizedEmail,
         password,
         email_confirm: true,
         user_metadata: { full_name },
       });
-
       if (createError) {
-        // If user already exists, find them and update instead
-        if (createError.message.includes("already been registered")) {
-          const { data: { users }, error: listError } = await adminClient.auth.admin.listUsers();
-          if (listError) {
-            return new Response(JSON.stringify({ error: listError.message }), {
-              status: 400,
-              headers: { ...corsHeaders, "Content-Type": "application/json" },
-            });
-          }
-          const existingUser = users.find((u: any) => u.email === email);
-          if (!existingUser) {
-            return new Response(JSON.stringify({ error: "Usuário não encontrado" }), {
-              status: 400,
-              headers: { ...corsHeaders, "Content-Type": "application/json" },
-            });
-          }
-          userId = existingUser.id;
-
-          // Update password and metadata
-          await adminClient.auth.admin.updateUserById(userId, {
-            password,
-            user_metadata: { full_name },
-          });
-        } else {
-          return new Response(JSON.stringify({ error: createError.message }), {
-            status: 400,
-            headers: { ...corsHeaders, "Content-Type": "application/json" },
-          });
+        if (
+          createError.code === "email_exists" || createError.code === "user_already_exists" ||
+          /already (?:been )?registered/i.test(createError.message)
+        ) {
+          throw new HttpError(409, "Este e-mail já está em uso. Use outro e-mail para criar um membro.");
         }
-      } else {
-        userId = newUser.user.id;
+        if (!createError.status || createError.status >= 500) {
+          throw new HttpError(503, pendingMessage);
+        }
+        throw new HttpError(400, createError.message);
+      }
+      const userId = newUser?.user?.id;
+      if (!userId || newUser.user.email?.toLowerCase() !== normalizedEmail) {
+        throw new HttpError(503, pendingMessage);
       }
 
-      // Assign role (upsert to avoid duplicates)
-      const { error: roleError } = await adminClient
-        .from("user_roles")
-        .upsert({ user_id: userId, role }, { onConflict: "user_id,role" });
-
-      if (roleError) {
-        return new Response(JSON.stringify({ error: roleError.message }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      // Resolve target company: admins forced to their own company; master may pass one.
-      const targetCompanyId = resolveTargetCompanyId(requestCompanyId);
-
-      if (!targetCompanyId) {
-        return new Response(JSON.stringify({ error: "Não foi possível determinar a empresa de destino" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      const { error: memberError } = await adminClient
-        .from("company_members")
-        .upsert(
-          { user_id: userId, company_id: targetCompanyId },
-          { onConflict: "user_id" }
-        );
+      // Attach only a fresh account and never overwrite a membership.
+      const { error: memberError } = await adminClient.from("company_members").insert({
+        user_id: userId,
+        company_id: featureCompanyId,
+      });
       if (memberError) {
-        console.error("company_members upsert error:", memberError.message);
+        console.error("team member membership could not be confirmed", userId, memberError.code);
+        throw new HttpError(503, pendingMessage);
+      }
+
+      const { error: roleError } = await adminClient.from("user_roles").upsert(
+        { user_id: userId, role },
+        { onConflict: "user_id,role", ignoreDuplicates: true },
+      );
+      if (roleError) {
+        // A lost response can follow a successful write. Preserve the account for review.
+        console.error("team member role could not be confirmed", userId, roleError.code);
+        throw new HttpError(503, pendingMessage);
       }
 
       return new Response(JSON.stringify({ success: true, user_id: userId }), {
@@ -289,32 +271,32 @@ Deno.serve(async (req) => {
       });
     }
 
-    if (action === "update-password") {
-      const { user_id, new_password } = body;
-
-      if (!user_id || !new_password) {
-        return new Response(JSON.stringify({ error: "Missing required fields" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
+    if (action === "update-password" || action === "update-email") {
+      const { user_id, new_password, email } = body;
+      const changingPassword = action === "update-password";
+      const value = changingPassword ? new_password : email;
+      if (typeof user_id !== "string" || !user_id || typeof value !== "string" || !value) {
+        throw new HttpError(400, "Missing required fields");
+      }
+      if (changingPassword && value.length < 6) {
+        throw new HttpError(400, "Password must be at least 6 characters");
       }
 
-      if (new_password.length < 6) {
-        return new Response(JSON.stringify({ error: "Password must be at least 6 characters" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
+      const targetUserId = user_id.toLowerCase();
+      await requireCredentialUpdateAccess(targetUserId);
+      const { data: guardReady, error: guardError } = await adminClient.rpc("service_team_credential_guard_ready");
+      if (guardError || guardReady !== true) {
+        throw new HttpError(503, "Não foi possível validar a proteção da conta.");
       }
-
-      if (!(await assertSameCompany(user_id))) {
-        return new Response(JSON.stringify({ error: "Forbidden: target user is not in your company" }), {
-          status: 403,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      const { data: targetAccount, error: targetAccountError } = await adminClient.auth.admin.getUserById(user_id);
-      if (targetAccountError || !targetAccount?.user) {
+      const { data, error } = await adminClient.auth.admin.updateUserById(
+        targetUserId,
+        {
+          ...(changingPassword ? { password: value } : { email: value }),
+          app_metadata: { sett_team_credential_actor: callerId },
+        },
+      );
+      if (error) await requireCredentialUpdateAccess(targetUserId);
+      if (error?.status === 404 && error.code === "user_not_found") {
         return new Response(JSON.stringify({
           error: "Este registro é histórico e ainda não possui uma conta de acesso neste ambiente.",
           code: "AUTH_ACCOUNT_MISSING",
@@ -323,57 +305,9 @@ Deno.serve(async (req) => {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
-
-      const { error: updateError } = await adminClient.auth.admin.updateUserById(user_id, {
-        password: new_password,
-      });
-
-      if (updateError) {
-        return new Response(JSON.stringify({ error: updateError.message }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      return new Response(JSON.stringify({ success: true }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    if (action === "update-email") {
-      const { user_id, email } = body;
-      if (!user_id || !email) {
-        return new Response(JSON.stringify({ error: "Missing user_id or email" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      if (!(await assertSameCompany(user_id))) {
-        return new Response(JSON.stringify({ error: "Forbidden: target user is not in your company" }), {
-          status: 403,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-
-      const { data: targetAccount, error: targetAccountError } = await adminClient.auth.admin.getUserById(user_id);
-      if (targetAccountError || !targetAccount?.user) {
-        return new Response(JSON.stringify({
-          error: "Este registro é histórico e ainda não possui uma conta de acesso neste ambiente.",
-          code: "AUTH_ACCOUNT_MISSING",
-        }), {
-          status: 409,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      const { error: updateError } = await adminClient.auth.admin.updateUserById(user_id, { email });
-      if (updateError) {
-        return new Response(JSON.stringify({ error: updateError.message }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
+      if (error?.status && error.status < 500) throw new HttpError(400, error.message);
+      if (error || data?.user?.id !== targetUserId) {
+        throw new HttpError(503, "Não foi possível confirmar a alteração das credenciais.");
       }
 
       return new Response(JSON.stringify({ success: true }), {

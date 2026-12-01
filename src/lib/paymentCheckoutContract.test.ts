@@ -81,7 +81,8 @@ describe("public credit-card checkout contract", () => {
     expect(edgeSource).toContain("resolveBrazilianBillingProfile(student)");
     expect(edgeSource).toContain("domesticAsaasMobilePhone(student)");
     expect(edgeSource).toContain('billingField(student, "billing_cpf_cnpj", "cpf")');
-    expect(uiSource).toContain("DADOS DE COBRANÇA NO BRASIL");
+    expect(uiSource).toContain("DADOS DO PAGADOR");
+    expect(uiSource).toContain("O país de cobrança pode ser diferente do país de residência do aluno.");
     const profileAction = paymentContextSource.slice(
       paymentContextSource.indexOf("async function setBrazilianBillingProfile"),
       paymentContextSource.indexOf("Deno.serve"),
@@ -93,7 +94,12 @@ describe("public credit-card checkout contract", () => {
     expect(registrationSource).toContain("billingPayloadForRegistration");
     expect(registrationSource).toContain("const paymentLink = await createPaymentLink");
     expect(registrationSource).not.toContain("manualPaymentRequired: true");
-    expect(uiSource).toContain('disabled={loading || billingCountryCode !== "BR"}');
+    expect(uiSource).toContain('disabled={loading || !billingConfirmed || billingCountryCode !== payerCountryCode}');
+    expect(uiSource).toContain('if (!isBrazilianPayer || !billingConfirmed || billingCountryCode !== "BR") return;');
+    expect(uiSource).toContain('"create-foreign-card-payment"');
+    expect(uiSource).toContain('checkoutMode: "hosted"');
+    expect(edgeSource).toContain("assertPaymentPayerScope");
+    expect(edgeSource).toContain("A cobrança internacional anterior ainda está sendo conciliada.");
   });
 
   it("enforces the typed company installment policy from the authoritative plan duration", () => {

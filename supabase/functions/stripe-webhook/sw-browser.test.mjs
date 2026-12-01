@@ -43,7 +43,7 @@ test("Chromium: SW retries a truncated 200 module and preserves healthy shell ac
   const origin = `http://127.0.0.1:${server.address().port}`;
   let browser;
   try {
-    browser = await chromium.launch({ headless: true });
+    browser = await chromium.launch({ headless: true, ...(process.env.PLAYWRIGHT_CHANNEL ? { channel: process.env.PLAYWRIGHT_CHANNEL } : {}) });
     const context = await browser.newContext();
     const page = await context.newPage();
     await page.goto(origin);

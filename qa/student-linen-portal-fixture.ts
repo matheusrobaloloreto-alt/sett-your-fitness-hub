@@ -129,6 +129,11 @@ export function createLinenPortalFixture(
     }, `sett-personal-theme-mode:user:${userId}`);
     await context.routeWebSocket("**/*", (socket) => {
       const url = new URL(socket.url());
+      // Dev-server HMR is local infrastructure, not an application backend.
+      // Close it without networking; retain the deny guard for every other host.
+      const app = new URL(appOrigin);
+      if (["127.0.0.1", "localhost"].includes(app.hostname)
+        && url.host === app.host && url.pathname === "/") return socket.close();
       if (url.hostname !== new URL(backendOrigin).hostname) {
         state.unexpectedRequests.push(`WS ${url.hostname}${url.pathname}`);
         return socket.close();

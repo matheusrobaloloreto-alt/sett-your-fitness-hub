@@ -414,7 +414,7 @@ async function loadProfessorContext(
       .limit(1),
     supabase
       .from("functional_assessments")
-      .select("created_at, modalidade, nivel, historico_lesoes, report_text, assessment_json")
+      .select("created_at, modalidade, nivel, historico_lesoes, report_text, assessment_json").eq("status", "completed")
       .eq("student_id", studentId)
       .order("created_at", { ascending: false })
       .limit(1),

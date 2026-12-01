@@ -1,6 +1,6 @@
 // Central de IA (white-label): questionário que molda a "IA-coração" ao professor/dono da unidade.
 // Identidade e notas contextuais. Politicas executaveis de geracao usam parametros tipados.
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,12 +8,11 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Switch } from '@/components/ui/switch';
 import AssessmentProtocolEditor from '@/lib/prescription/AssessmentProtocolEditor';
-import { supabase } from '@/integrations/supabase/client';
 import { toast } from "sonner";
 import { Loader2, Sparkles } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 import { useMaster } from "@/contexts/MasterContext";
-import { fetchCompanyAiConfig, saveCompanyAiConfig, type CompanyAiConfig } from "@/lib/companyAiConfig";
+import { fetchCompanyAiConfigForEditing, saveCompanyAiConfig, type CompanyAiConfig, type CompanyAiConfigSnapshot } from "@/lib/companyAiConfig";
 
 const EMPTY: CompanyAiConfig = {
   assistant_name: "", consultancy_name: "", methodology: "", plans_payment: "", tone: "",
@@ -34,32 +33,37 @@ export default function CompanyOnboarding() {
   const canManageWhatsApp = role === 'admin' || role === 'master';
   const [whatsAppEnabled, setWhatsAppEnabled] = useState(false);
   const [whatsAppError, setWhatsAppError] = useState('');
+  const [snapshot, setSnapshot] = useState<CompanyAiConfigSnapshot | null>(null);
+  const [reload, setReload] = useState(0);
+  const scope = useRef({ companyId: effectiveCompanyId });
+  if (scope.current.companyId !== effectiveCompanyId) scope.current = { companyId: effectiveCompanyId };
+  const writing = useRef(false);
 
   useEffect(() => {
     let on = true;
-    setLoading(true);
+    setLoading(true); setSaving(false);
     setWhatsAppEnabled(false); setWhatsAppError('');
-    fetchCompanyAiConfig(effectiveCompanyId).then(async (c) => {
-      if (effectiveCompanyId && canManageWhatsApp) {
-        const { data, error } = await supabase.from('company_ai_config').select('bnito_whatsapp_enabled').eq('company_id', effectiveCompanyId).maybeSingle();
-        if (!on) return;
-        if (error) setWhatsAppError('Nao foi possivel carregar a permissao do WhatsApp.');
-        else setWhatsAppEnabled(data?.bnito_whatsapp_enabled === true);
-      }
-      // garante strings nos campos (evita null no input controlado)
-      if (on) { setForm({ ...EMPTY, ...c }); setLoading(false); }
-    }).catch(() => { if (on) { setWhatsAppError('Nao foi possivel carregar a configuracao.'); setLoading(false); } });
+    setSnapshot(null);
+    fetchCompanyAiConfigForEditing(effectiveCompanyId || '').then(result => {
+      if (!on) return;
+      setSnapshot(result);
+      setWhatsAppEnabled(result.config.bnito_whatsapp_enabled);
+      setForm({ ...EMPTY, ...result.config });
+      setLoading(false);
+    }).catch(() => { if (on) { setWhatsAppError('Não foi possível carregar a configuração. Recarregue antes de editar.'); setLoading(false); } });
     return () => { on = false; };
-  }, [effectiveCompanyId, canManageWhatsApp]);
+  }, [effectiveCompanyId, canManageWhatsApp, reload]);
 
   const set = (k: keyof CompanyAiConfig, v: string) => setForm((f) => ({ ...f, [k]: v }));
 
   const save = async (complete: boolean) => {
     if (!effectiveCompanyId) { toast.error("Empresa não identificada"); return; }
-    if (canManageWhatsApp && whatsAppError) { toast.error(whatsAppError); return; }
+    if (writing.current || !snapshot || snapshot.companyId !== effectiveCompanyId || whatsAppError) { toast.error(whatsAppError); return; }
     const t = (v: string | null) => (typeof v === "string" ? v.trim() : "") || null;
+    writing.current = true;
     setSaving(true);
-    const { error } = await saveCompanyAiConfig(effectiveCompanyId, {
+    const requestScope = scope.current;
+    const { error, snapshot: confirmed } = await saveCompanyAiConfig(effectiveCompanyId, {
       assistant_name: form.assistant_name?.trim() || "Assistente",
       consultancy_name: t(form.consultancy_name),
       tone: t(form.tone),
@@ -78,16 +82,12 @@ export default function CompanyOnboarding() {
       plans_payment: t(form.plans_payment),
       onboarding_completed: complete,
       ...(canManageWhatsApp ? { bnito_whatsapp_enabled: whatsAppEnabled } : {}),
-    });
+    }, snapshot);
+    writing.current = false;
+    if (scope.current !== requestScope) return;
     setSaving(false);
-    if (error) toast.error("Erro ao salvar", { description: error });
-    else {
-      if (canManageWhatsApp) {
-        const { data, error: readError } = await supabase.from('company_ai_config').select('bnito_whatsapp_enabled').eq('company_id', effectiveCompanyId).maybeSingle();
-        if (readError || data?.bnito_whatsapp_enabled !== whatsAppEnabled) { toast.error('Nao foi possivel confirmar a permissao salva do WhatsApp.'); return; }
-      }
-      toast.success(complete ? "Configuração concluída!" : "Rascunho salvo");
-    }
+    if (error) { setWhatsAppError(error); toast.error("Erro ao salvar", { description: error }); }
+    else if (confirmed) { setSnapshot(confirmed); toast.success(complete ? "Configuração concluída!" : "Rascunho salvo"); }
   };
 
   if (!effectiveCompanyId) {
@@ -131,6 +131,8 @@ export default function CompanyOnboarding() {
         </p>
       </div>
 
+      {whatsAppError && <div role="alert"><p>{whatsAppError}</p><Button disabled={saving} onClick={() => setReload(value => value + 1)}>Descartar rascunho e recarregar</Button></div>}
+      <fieldset className="min-w-0 space-y-6" disabled={saving || !!whatsAppError || !snapshot}>
       {section("Identidade", <>
         <div className="space-y-1.5">
           <Label>Nome da sua consultoria</Label>
@@ -186,7 +188,6 @@ export default function CompanyOnboarding() {
           <Label htmlFor="bnito-whatsapp-enabled">Assistente no WhatsApp</Label>
           <Switch id="bnito-whatsapp-enabled" checked={whatsAppEnabled} onCheckedChange={setWhatsAppEnabled} disabled={saving || !!whatsAppError} />
         </div>}
-        {canManageWhatsApp && whatsAppError && <p role="alert" className="text-sm text-destructive">{whatsAppError}</p>}
         {ta("communication_style", "Regras de conversa no dia a dia",
           "Ex: respostas curtas no WhatsApp, sempre explicar o 'porquê' de forma simples, motivar sem pressionar, 1-2 dicas práticas por dúvida.")}
       </>)}
@@ -217,9 +218,10 @@ export default function CompanyOnboarding() {
           "A IA usa para responder dúvidas comerciais e direcionar ao plano certo.")}
       </>)}
 
+      </fieldset>
       <div className="flex items-center justify-end gap-2 pb-8">
-        <Button variant="ghost" onClick={() => save(false)} disabled={saving}>Salvar rascunho</Button>
-        <Button onClick={() => save(true)} disabled={saving}>
+        <Button variant="ghost" onClick={() => save(false)} disabled={saving || !!whatsAppError || !snapshot}>Salvar rascunho</Button>
+        <Button onClick={() => save(true)} disabled={saving || !!whatsAppError || !snapshot}>
           {saving ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : <Sparkles className="h-4 w-4 mr-1.5" />}
           Concluir configuração
         </Button>
