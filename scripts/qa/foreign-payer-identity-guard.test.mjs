@@ -55,7 +55,7 @@ function fixture({ phase = 'post', mutation, existingClaim = false, linked = fal
     else if (mutation === 'tenant') current.company_id = 'other';
     else if (mutation === 'identity') current.full_name = 'Payer B';
     else if (mutation === 'revision') current.billing_identity_revision++;
-    else if (mutation === 'contact') { current.full_name = 'Student new display'; current.email = 'login-new@example.invalid'; current.country_code = 'PT'; current.updated_at = '2026-12-02'; } 
+    else if (mutation === 'contact') { current.full_name = 'Student new display'; current.email = 'login-new@example.invalid'; current.country_code = 'PT'; current.updated_at = '2026-12-02'; }
     else throw Error('invalid fixture mutation');
   }
   const context = vm.createContext({ console, HttpError, supabaseAdmin: admin,
