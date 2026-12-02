@@ -1,3 +1,4 @@
+import { IsolatedNativePostgres, nativeSqlRequested } from "./isolatedNativePostgresTestHelper";
 // Opt-in SQL fixture on a fresh owned postmaster; no shared database access.
 // Execution is serialized by root. Importing this file does not start the runtime.
 import { it, expect } from 'vitest';
@@ -6,10 +7,9 @@ import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 import { generateTrainingProgram } from '../../supabase/functions/_shared/prescription/engine';
 import { parseSettingsRecord } from '../../supabase/functions/_shared/company-product-settings';
-it.skipIf(process.env.RUN_METHODOLOGY_SQL !== '1')('SQL save/reload consumes policy with auth/tenant/history/OCC guards and both validators reject bad fields', async () => {
+it.skipIf(process.env.RUN_METHODOLOGY_SQL !== '1' && !nativeSqlRequested())('SQL save/reload consumes policy with auth/tenant/history/OCC guards and both validators reject bad fields', async () => {
   const runtimeModule = pathToFileURL(resolve(process.cwd(), 'scripts/qa/commercial-complete-runtime.mjs')).href;
-  const { Runtime } = await import(/* @vite-ignore */ runtimeModule);
-  const runtime = new Runtime();
+  const runtime = nativeSqlRequested() ? new IsolatedNativePostgres() : new (await import(/* @vite-ignore */ runtimeModule)).Runtime();
   try {
     await runtime.start();
     const original = readFileSync('supabase/migrations/20261026092601_company_product_settings.sql', 'utf8');

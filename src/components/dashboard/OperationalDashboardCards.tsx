@@ -6,6 +6,7 @@ import { format, parseISO } from "date-fns";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Textarea } from "@/components/ui/textarea";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { WhatsAppChatPanelContext } from "@/components/WhatsAppChatPanelContext";
 import { requestWhatsAppChatPanel } from "@/lib/whatsappChatPanel";
@@ -15,7 +16,8 @@ import { normalizeSalesStage } from "@/lib/salesFunnelView";
 
 import { readForIds, readPages, type Page } from "@/lib/pagedRead";
 import { OPEN_ENROLLMENT_STATUSES, PORTFOLIO_TRAINER_COLUMN } from "@/lib/studentRoster";
-import { dashboardFeedbackAction, readDashboardFeedbackOrigins } from "@/lib/dashboardFeedback";
+import { dashboardFeedbackAction, readDashboardFeedbackOrigins, readDashboardFeedbackResolutions,
+  feedbackNeedsAdjustment, resolveDashboardFeedback, validResolutionNote, readPendingDashboardFeedback } from "@/lib/dashboardFeedback";
 import {
   cadenceStudentStatusLabel, getCadencePendingAt, getCadenceReason, selectContactCadenceRows,
   type CadenceAge, type CadenceAudience, type CadenceReason, type OperationalCadenceRow,
@@ -199,18 +201,17 @@ export function WorkoutFeedbackDashboardCard({ scope, routePrefix, allowStudentN
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const scopeKey = JSON.stringify(scope);
+  const activeScope = useRef(scopeKey);
+  activeScope.current = scopeKey;
+  const [confirmation, setConfirmation] = useState<{ id: string; studentId: string; scopeKey: string; note: string; reviewed: boolean } | null>(null);
+  useEffect(() => { setConfirmation(null); }, [scopeKey]);
   const query = useQuery({
     queryKey: ["dashboard-workout-feedback", scope],
     enabled: Boolean(scope),
     queryFn: async () => {
       const { companyId, studentIds } = scope!;
-      const page = (from: number, to: number, ids?: string[]) => {
-        let request = supabase.from("workout_feedback").select("id, student_id, workout_title, created_at, pain_areas, students(full_name)")
-          .eq("company_id", companyId).is("trainer_replied_at", null);
-        if (ids) request = request.in("student_id", ids);
-        return request.order("created_at", { ascending: false }).order("id").range(from, to);
-      };
-      const rows = studentIds ? await readForIds(studentIds, (ids, from, to) => page(from, to, ids)) : await readPages(page);
+      const rows = await readPages((from, to) => readPendingDashboardFeedback(companyId, studentIds, from, to - from + 1));
       return rows.sort((a, b) => b.created_at.localeCompare(a.created_at));
     },
   });
@@ -227,35 +228,102 @@ export function WorkoutFeedbackDashboardCard({ scope, routePrefix, allowStudentN
       return rows;
     },
   });
+  const resolutionKey = ["dashboard-workout-feedback-resolutions", scope, feedbackIds];
+  const resolutions = useQuery({
+    queryKey: resolutionKey,
+    enabled: Boolean(scope && feedbackIds.length),
+    queryFn: async () => {
+      const rows = [];
+      for (let from = 0; from < feedbackIds.length; from += 100) {
+        rows.push(...await readDashboardFeedbackResolutions(scope!.companyId, feedbackIds.slice(from, from + 100)));
+      }
+      return rows;
+    },
+  });
+  const resolvedByFeedback = new Map(resolutions.data?.map(row => [row.feedback_id, row]));
+  const resolve = useMutation({
+    mutationFn: async (request: NonNullable<typeof confirmation> & { companyId: string }) => {
+      if (!allowStudentNavigation || !request.reviewed || activeScope.current !== request.scopeKey) throw new Error("Confirme a revisão no contexto atual.");
+      return resolveDashboardFeedback(request.companyId, request.id, request.studentId, request.note);
+    },
+    onSuccess: (data, request) => {
+      // No optimistic close: only an exact, complete persisted receipt closes it.
+      queryClient.setQueriesData<Awaited<ReturnType<typeof readDashboardFeedbackResolutions>>>({
+        queryKey: ["dashboard-workout-feedback-resolutions"],
+        predicate: query => JSON.stringify(query.queryKey[1]) === request.scopeKey,
+      }, current => current ? [...current.filter(row => row.feedback_id !== data.feedback_id), data] : current);
+      if (activeScope.current === request.scopeKey) {
+        setConfirmation(null);
+        toast.success("Treino revisado. Ajuste marcado como resolvido.");
+      }
+    },
+    onError: (error, request) => {
+      if (activeScope.current === request.scopeKey) toast.error(error.message);
+    },
+    onSettled: (_data, error, request) => {
+      if (error) return; // An incomplete/lost ACK keeps this local item pending. Replay is safe.
+      void queryClient.invalidateQueries({ queryKey: ["dashboard-workout-feedback"], predicate: query => JSON.stringify(query.queryKey[1]) === request.scopeKey });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard-workout-feedback-resolutions"], predicate: query => JSON.stringify(query.queryKey[1]) === request.scopeKey });
+    },
+  });
   const byFeedback = new Map(!origins.error
     ? origins.data?.map(origin => [origin.feedback_id, origin]) : undefined);
   const acknowledge = useMutation({
-    mutationFn: async (feedbackId: string) => {
-      if (!scope || !allowWhatsApp) throw new Error("Acesso ao WhatsApp indisponível.");
-      const result = await dashboardFeedbackAction("acknowledge-workout-feedback", scope.companyId, feedbackId);
+    mutationFn: async (request: { feedbackId: string; companyId: string; scopeKey: string; originKey: unknown[] }) => {
+      if (!scope || !allowStudentNavigation || !allowWhatsApp) throw new Error("Acesso ao WhatsApp indisponível.");
+      const result = await dashboardFeedbackAction("acknowledge-workout-feedback", request.companyId, request.feedbackId);
       if (result?.reviewed !== true) throw new Error("Revisão ainda não confirmada.");
     },
-    onError: (error) => toast.error(error.message),
-    onSuccess: () => toast.success("Curtida aceita pelo provedor. Feedback revisado."),
-    onSettled: () => queryClient.invalidateQueries({ queryKey: originKey, exact: true }),
+    onError: (error, request) => { if (activeScope.current === request.scopeKey) toast.error(error.message); },
+    onSuccess: (_data, request) => { if (activeScope.current === request.scopeKey) toast.success("Curtida aceita pelo provedor. Feedback revisado."); },
+    onSettled: (_data, _error, request) => queryClient.invalidateQueries({ queryKey: request.originKey, exact: true }),
   });
   const reply = useMutation({
-    mutationFn: async (row: { id: string; student_id: string }) => {
-      if (!scope || !allowWhatsApp) throw new Error("Acesso ao WhatsApp indisponível.");
-      const result = await dashboardFeedbackAction("workout-feedback-origin", scope.companyId, row.id);
+    mutationFn: async (row: { id: string; student_id: string; companyId: string; scopeKey: string }) => {
+      if (!scope || !allowStudentNavigation || !allowWhatsApp) throw new Error("Acesso ao WhatsApp indisponível.");
+      const result = await dashboardFeedbackAction("workout-feedback-origin", row.companyId, row.id);
       if (!result?.chatId || result.studentId !== row.student_id) throw new Error("Mensagem original indisponível.");
-      return { companyId: scope.companyId, chatId: result.chatId, studentId: row.student_id, dashboardFeedbackId: row.id };
+      return { companyId: row.companyId, chatId: result.chatId, studentId: row.student_id, dashboardFeedbackId: row.id };
     },
-    onSuccess: (request) => {
+    onSuccess: (request, row) => {
+      if (activeScope.current !== row.scopeKey) return;
       if (!requestWhatsAppChatPanel(request)) navigate(`/${routePrefix}/whatsapp-chat`, { state: request });
     },
-    onError: (error) => toast.error(error.message),
+    onError: (error, row) => { if (activeScope.current === row.scopeKey) toast.error(error.message); },
   });
-  const rows = query.data?.filter(row => !byFeedback.get(row.id)?.reviewed_at);
+  const feedbackChatPanel = useContext(WhatsAppChatPanelContext);
+  const wasFeedbackChatOpen = useRef(false);
+  useEffect(() => {
+    const capturedScope = JSON.parse(scopeKey) as Scope | null;
+    if (!capturedScope) return;
+    const refresh = () => {
+      void queryClient.invalidateQueries({ queryKey: ["dashboard-workout-feedback", capturedScope], exact: true });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard-workout-feedback-origins"], predicate: query => JSON.stringify(query.queryKey[1]) === scopeKey });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard-workout-feedback-resolutions"], predicate: query => JSON.stringify(query.queryKey[1]) === scopeKey });
+    };
+    const subscription = supabase.channel(`dashboard-feedback:${capturedScope.companyId}:${capturedScope.actorId}`)
+      .on("postgres_changes", { event: "*", schema: "public", table: "workout_feedback", filter: `company_id=eq.${capturedScope.companyId}` }, refresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "workout_feedback_resolutions", filter: `company_id=eq.${capturedScope.companyId}` }, refresh)
+      .subscribe();
+    return () => { void supabase.removeChannel(subscription); };
+  }, [queryClient, scopeKey]);
+  useEffect(() => {
+    const open = !!feedbackChatPanel?.isChatPanelOpen;
+    if (wasFeedbackChatOpen.current && !open) {
+      void queryClient.invalidateQueries({ queryKey: ["dashboard-workout-feedback", JSON.parse(scopeKey)], exact: true });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard-workout-feedback-origins"], predicate: query => JSON.stringify(query.queryKey[1]) === scopeKey });
+      void queryClient.invalidateQueries({ queryKey: ["dashboard-workout-feedback-resolutions"], predicate: query => JSON.stringify(query.queryKey[1]) === scopeKey });
+    }
+    wasFeedbackChatOpen.current = open;
+  }, [feedbackChatPanel?.isChatPanelOpen, queryClient, scopeKey]);
+  // The server has already selected pending feedback (including replied origin-only
+  // adjustments). A failed supplemental origin read must never remove a row.
+  const rows = query.data?.filter(row => !byFeedback.get(row.id)?.reviewed_at && !resolvedByFeedback.get(row.id)?.resolved_at);
   return <DashboardCard title="Feedbacks de treino" icon={MessageCircle}>
+    {resolutions.error && <p role="alert" className="text-sm text-destructive">Não foi possível confirmar o status dos ajustes. Atualize antes de resolver.</p>}
     {rows?.length && !query.error ? <div className="max-h-72 space-y-2 overflow-auto">{rows.map(row => {
       const origin = byFeedback.get(row.id);
-      const adjustment = origin?.needs_adjustment || (Array.isArray(row.pain_areas) && row.pain_areas.length > 0);
+      const adjustment = feedbackNeedsAdjustment(row, origin);
       const originStatus = origins.isLoading ? "Verificando origem"
         : origins.error ? "Origem do WhatsApp indisponível"
         : "Sem mensagem original vinculada no WhatsApp";
@@ -271,13 +339,26 @@ export function WorkoutFeedbackDashboardCard({ scope, routePrefix, allowStudentN
           <p className="text-xs text-muted-foreground">{detail}</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          {origin?.has_original && allowWhatsApp ? <>
-            <Button type="button" variant="outline" size="sm" disabled={reply.isPending} onClick={() => reply.mutate(row)}>Responder</Button>
+          {origin?.has_original && allowWhatsApp && allowStudentNavigation ? <>
+            <Button type="button" variant="outline" size="sm" disabled={reply.isPending} onClick={() => scope && reply.mutate({ ...row, companyId: scope.companyId, scopeKey })}>Responder</Button>
             <Button type="button" variant="outline" size="sm" disabled={acknowledge.isPending || adjustment || !!origin.reaction_attempted_at}
-              onClick={() => acknowledge.mutate(row.id)}>OK</Button>
+              onClick={() => scope && acknowledge.mutate({ feedbackId: row.id, companyId: scope.companyId, scopeKey, originKey })}>OK</Button>
           </> : allowStudentNavigation && <Link className={actionClass}
             to={`/${routePrefix}/students/${row.student_id}?tab=analytics`}>Ver feedback</Link>}
+          {adjustment && allowStudentNavigation && !origins.isLoading && !origins.error && !resolutions.isLoading && !resolutions.error &&
+            <Button type="button" variant="outline" size="sm" disabled={resolve.isPending}
+              onClick={() => setConfirmation({ id: row.id, studentId: row.student_id, scopeKey, note: "", reviewed: false })}>Marcar ajuste como resolvido</Button>}
         </div>
+        {confirmation?.id === row.id && confirmation.scopeKey === scopeKey && allowStudentNavigation && <div className="w-full space-y-2 rounded border p-3" role="group" aria-label="Confirmar resolução do ajuste">
+          <p className="text-sm">Enviar uma resposta ou curtida não resolve este ajuste. Confirme somente após revisar o treino.</p>
+          <Textarea aria-label="Providência tomada após revisar o treino" maxLength={1500} value={confirmation.note}
+            onChange={event => setConfirmation({ ...confirmation, note: event.target.value })} />
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={confirmation.reviewed}
+            onChange={event => setConfirmation({ ...confirmation, reviewed: event.target.checked })} />Revisei o treino e confirmei a providência descrita</label>
+          <Button type="button" size="sm" disabled={!scope || !confirmation.reviewed || !validResolutionNote(confirmation.note) || resolve.isPending || !!origins.error || !!resolutions.error}
+            onClick={() => scope && resolve.mutate({ ...confirmation, companyId: scope.companyId })}>Confirmar resolução</Button>
+          <Button type="button" size="sm" variant="outline" disabled={resolve.isPending} onClick={() => setConfirmation(null)}>Cancelar</Button>
+        </div>}
       </div>;
     })}</div> : <DashboardQueueState loading={query.isLoading} error={query.error}
       empty={scope ? "Nenhum feedback de treino aguardando resposta." : "O resumo da empresa não inclui feedbacks por treino."} />}
