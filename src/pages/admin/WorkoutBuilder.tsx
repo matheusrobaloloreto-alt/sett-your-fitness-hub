@@ -1387,7 +1387,7 @@ export default function WorkoutBuilder() {
           resolveStudioAnamnesis({ studentId: context.student_id, companyId: context.company_id }),
           supabase
             .from("functional_assessments")
-            .select("nivel, assessment_json, report_text, created_at")
+            .select("nivel, assessment_json, report_text, created_at").eq("status", "completed")
             .eq("student_id", context.student_id)
             .order("created_at", { ascending: false })
             .limit(1)

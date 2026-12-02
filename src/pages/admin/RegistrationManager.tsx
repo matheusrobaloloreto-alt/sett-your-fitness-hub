@@ -662,7 +662,7 @@ export default function RegistrationManager() {
           .order("id", { ascending: true })),
         loadStudentRows((studentIds) => (supabase as any)
           .from("functional_assessments")
-          .select("id, student_id")
+          .select("id, student_id").eq("status", "completed")
           .eq("company_id", effectiveCompanyId)
           .in("student_id", studentIds)
           .order("id", { ascending: true })),

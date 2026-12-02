@@ -26,6 +26,7 @@ interface SupabaseErrorLike {
 }
 
 interface FunctionalAssessmentInsert {
+  id: string;
   student_id: string;
   company_id: string;
   queixa_principal: string | null;
@@ -39,6 +40,7 @@ interface FunctionalAssessmentInsert {
 }
 
 interface AssessmentFrameInsert {
+  id: string;
   assessment_id: string;
   company_id: string;
   frame_index: number;
@@ -49,6 +51,16 @@ interface AssessmentFrameInsert {
   edited: boolean;
 }
 
+interface AssessmentCompletionQuery {
+  eq(column: string, value: string): AssessmentCompletionQuery;
+  select(columns: string): { single(): Promise<{ data: { id: string } | null; error: SupabaseErrorLike | null }> };
+}
+
+interface AssessmentReadQuery {
+  eq(column: string, value: string | number): AssessmentReadQuery;
+  maybeSingle(): Promise<{ data: { id: string } | null; error: SupabaseErrorLike | null }>;
+}
+
 interface VideoDbClient {
   storage: {
     from(bucket: string): {
@@ -56,6 +68,10 @@ interface VideoDbClient {
     };
   };
   from(table: "functional_assessments"): {
+    select(columns: string): AssessmentReadQuery;
+    update(row: { status: "completed" }): {
+      eq(column: string, value: string): AssessmentCompletionQuery;
+    };
     insert(row: FunctionalAssessmentInsert): {
       select(columns: string): {
         single(): Promise<{ data: { id: string } | null; error: SupabaseErrorLike | null }>;
@@ -63,6 +79,7 @@ interface VideoDbClient {
     };
   };
   from(table: "assessment_frames"): {
+    select(columns: string): AssessmentReadQuery;
     insert(row: AssessmentFrameInsert): Promise<{ error: SupabaseErrorLike | null }>;
   };
 }
@@ -196,6 +213,12 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
   onInitialVideoConsumed?: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const saveInFlight = useRef(false);
+  // Keep acknowledged frame writes on a retry in this mounted editor. A changed
+  // report/video starts a separate pending assessment without deleting evidence.
+  const pendingAssessment = useRef<{
+    id: string; created: boolean; completed: boolean; signature: string; blobs: Blob[]; frameIds: string[]; savedFrames: Set<number>;
+  } | null>(null);
   const [videoLoaded, setVideoLoaded] = useState(false);
   const [initialVideoLoading, setInitialVideoLoading] = useState(false);
   const [initialVideoError, setInitialVideoError] = useState("");
@@ -790,6 +813,8 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
 
   // ── Salvar avaliação (upload frames + grava no banco) ────────────────────
   async function save() {
+    if (saveInFlight.current) return;
+    saveInFlight.current = true;
     setSaving(true); setError("");
     try {
       let resolvedAnalysis = aiAnalysis;
@@ -828,37 +853,71 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
         total_compensacoes: framesToSave.reduce((s, fr) => s + fr.findings.filter(x => x.descricao.trim()).length, 0),
       } as unknown as JsonObject;
       const fallbackReport = typeof resolvedAnalysis?.relatorio_para_aluno === "string" ? resolvedAnalysis.relatorio_para_aluno : "";
-      const { data: assessment, error: e1 } = await videoDb
-        .from("functional_assessments")
-        .insert({
-          student_id: studentId, company_id: companyId,
-          queixa_principal: assessmentContext?.queixa_principal || null,
-          historico_lesoes: assessmentContext?.historico_lesoes || null,
-          modalidade: assessmentContext?.modalidade || null,
-          nivel: assessmentContext?.nivel || null,
-          report_text: resolvedReportText || fallbackReport,
-          assessment_json: assessmentJson,
-          status: "completed",
-          source: "video",
-        }).select("id").single();
-      if (e1) throw e1;
-      if (!assessment) throw new Error("A avaliação foi salva sem retornar ID.");
+      const signature = JSON.stringify([studentId, companyId, assessmentContext, assessmentJson, resolvedReportText]);
+      let pending = pendingAssessment.current;
+      if (!pending || pending.signature !== signature || pending.blobs.length !== framesToSave.length
+        || pending.blobs.some((blob, index) => blob !== framesToSave[index].blob)) {
+        pending = { id: crypto.randomUUID(), created: false, completed: false, signature,
+          blobs: framesToSave.map(frame => frame.blob), frameIds: framesToSave.map(() => crypto.randomUUID()), savedFrames: new Set() };
+        pendingAssessment.current = pending;
+      }
+      if (pending.completed) {
+        toast.success("Avaliação já salva.");
+        return;
+      }
+      if (!pending.created) {
+        const { data: created, error: createError } = await videoDb.from("functional_assessments")
+          .insert({
+            id: pending.id, student_id: studentId, company_id: companyId,
+            queixa_principal: assessmentContext?.queixa_principal || null,
+            historico_lesoes: assessmentContext?.historico_lesoes || null,
+            modalidade: assessmentContext?.modalidade || null, nivel: assessmentContext?.nivel || null,
+            report_text: resolvedReportText || fallbackReport, assessment_json: assessmentJson,
+            status: "pending", source: "video",
+          }).select("id").single();
+        if (createError || created?.id !== pending.id) {
+          // An insert can commit before its response is lost. The client ID is
+          // retained before IO; confirm only this student's same-tenant row.
+          const confirmed = await videoDb.from("functional_assessments").select("id")
+            .eq("id", pending.id).eq("company_id", companyId).eq("student_id", studentId).maybeSingle();
+          if (confirmed.error || confirmed.data?.id !== pending.id) {
+            throw createError || confirmed.error || new Error("Não foi possível confirmar a avaliação pendente.");
+          }
+        }
+        pending.created = true;
+      }
+      const assessment = { id: pending.id };
 
       // 2. Upload dos frames para storage + grava assessment_frames
       for (let i = 0; i < framesToSave.length; i++) {
+        if (pending.savedFrames.has(i)) continue;
         const fr = framesToSave[i];
         const path = `${companyId}/${assessment.id}/frame_${i}.jpg`;
         const { error: uploadError } = await videoDb.storage.from("assessment-frames").upload(path, fr.blob, { upsert: true });
         if (uploadError) throw uploadError;
         const { error: frameError } = await videoDb.from("assessment_frames").insert({
-          assessment_id: assessment.id, company_id: companyId,
+          id: pending.frameIds[i], assessment_id: assessment.id, company_id: companyId,
           frame_index: i, vista: fr.vista, image_url: path,
           ai_findings: fr.aiAnalyzed ? fr.findings.map(toSerializableFinding) : null,
           trainer_findings: fr.findings.map(toSerializableFinding),
           edited: !fr.aiAnalyzed || true,
         });
-        if (frameError) throw frameError;
+        if (frameError) {
+          const confirmed = await videoDb.from("assessment_frames").select("id")
+            .eq("id", pending.frameIds[i]).eq("company_id", companyId)
+            .eq("assessment_id", assessment.id).eq("frame_index", i).maybeSingle();
+          if (confirmed.error || confirmed.data?.id !== pending.frameIds[i]) throw frameError;
+        }
+        pending.savedFrames.add(i);
       }
+      // Complete only after every frame has an acknowledged storage + row write.
+      // The scoped update is idempotent if its response is lost and Save is retried.
+      const { data: completed, error: completionError } = await videoDb.from("functional_assessments")
+        .update({ status: "completed" }).eq("id", assessment.id)
+        .eq("company_id", companyId).eq("student_id", studentId).select("id").single();
+      if (completionError) throw completionError;
+      if (!completed || completed.id !== assessment.id) throw new Error("Não foi possível confirmar a conclusão da avaliação.");
+      pending.completed = true;
       onComplete?.(assessment.id, {
         id: assessment.id,
         report_text: resolvedReportText || fallbackReport,
@@ -893,7 +952,10 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
         setDeliverOpen(true);
       } catch { /* não bloqueia o save se o PDF/pasta falhar */ }
     } catch (e: unknown) { setError(errorMessage(e)); }
-    setSaving(false);
+    finally {
+      saveInFlight.current = false;
+      setSaving(false);
+    }
   }
 
   // Envia o PDF do laudo direto pro WhatsApp do aluno.

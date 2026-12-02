@@ -24,6 +24,8 @@ vi.mock("@/lib/studentChat", async importOriginal => ({
 
 describe("functional dashboard queues", () => {
   beforeEach(() => {
+    rpc.mockReset().mockImplementation(name => name === "pending_workout_feedback"
+      ? Promise.resolve({ data: [], error: null }) : undefined);
     const metadata = { select: vi.fn().mockReturnThis(), eq: vi.fn().mockReturnThis(),
       in: vi.fn().mockReturnThis(), order: vi.fn().mockReturnThis(),
       range: vi.fn().mockResolvedValue({ data: [], error: null }) };
@@ -212,6 +214,7 @@ describe("functional dashboard queues", () => {
     client.setQueryData(["dashboard-workout-feedback-origins", scope, rows.map(row => row.id)], [
       { feedback_id: "adjustment", has_original: true, needs_adjustment: true, reviewed_at: null, reaction_attempted_at: null },
     ]);
+    client.setQueryData(["dashboard-workout-feedback-resolutions", scope, rows.map(row => row.id)], []);
     invoke.mockResolvedValueOnce({ data: { chatId: "exact-chat", studentId: "adjustment-student" }, error: null });
     const request = vi.fn((event: Event) => event.preventDefault());
     window.addEventListener("sett:open-whatsapp-chat", request, { once: true });

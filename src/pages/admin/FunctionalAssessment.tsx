@@ -84,7 +84,7 @@ export default function FunctionalAssessment() {
     if (!studentId) { setResult(null); return; }
     (async () => {
       const { data } = await supabase.from("functional_assessments")
-        .select("*").eq("student_id", studentId)
+        .select("*").eq("status", "completed").eq("student_id", studentId)
         .order("created_at", { ascending: false }).limit(1).maybeSingle();
       setResult(data ?? null);
       if (data) {

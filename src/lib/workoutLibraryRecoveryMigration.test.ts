@@ -1,3 +1,4 @@
+import { IsolatedNativePostgres, nativeSqlRequested } from "./isolatedNativePostgresTestHelper";
 import { execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { readFileSync } from "node:fs";
@@ -40,9 +41,11 @@ describe("workout library recovery migration contract", () => {
   });
 });
 
-// Opt in only to an installed local Docker DB. Create/drop a separate synthetic
-// database; never use the container's application database or a connection URL.
+// Explicit opt-in: owned native cluster, or a separate synthetic Docker database.
+// Never use an existing application database or a connection URL.
 const container = process.env.SETT_LOCAL_DB_CONTAINER;
+const native = nativeSqlRequested();
+let nativeRuntime: IsolatedNativePostgres;
 const database = `sett_library_recovery_qa_${process.pid}`;
 const company = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
 const other = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
@@ -55,7 +58,8 @@ const runQuery = (args: string[], input?: string, timeout = 45000) => {
   if (stoppingQueries) return Promise.reject(new Error("Synthetic PostgreSQL queries stopped before cleanup."));
   let child: ChildProcess;
   const pending = new Promise<string>((resolve, reject) => {
-    child = execFile("docker", args, { encoding: "utf8", timeout }, (error, stdout, stderr) => {
+    const connection = native ? nativeRuntime.connection() : { file: "docker", args, env: process.env };
+    child = execFile(connection.file, native ? connection.args : args, { encoding: "utf8", timeout, env: connection.env }, (error, stdout, stderr) => {
       if (error) reject(new Error(`Synthetic psql failed: ${error.message}; stdout=${JSON.stringify(stdout)}; stderr=${JSON.stringify(stderr)}`));
       else if (!stdout.trim()) reject(new Error(`Synthetic psql returned empty stdout; stderr=${JSON.stringify(stderr)}`));
       else resolve(stdout);
@@ -85,22 +89,28 @@ function concurrentResult(output: string) {
 }
 let createdDatabase = false;
 
-describe.skipIf(!container)("local PostgreSQL workout recovery", () => {
+describe.skipIf(!container && !native)("local PostgreSQL workout recovery", () => {
   beforeAll(async () => {
-    const isLocalSupabase = container && /^supabase_db_[a-zA-Z0-9_-]+$/.test(container);
-    const isIsolatedQaServer = container && /^sett-self-service-xp-isolated-20261026(?:-supabase)?$/.test(container);
-    if (!isLocalSupabase && !isIsolatedQaServer) throw new Error("Only an approved local PostgreSQL Docker container is allowed.");
-    if (isIsolatedQaServer) {
-      await execAsync("docker", ["exec", container!, "psql", "-X", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", `
-        do $$ begin
-          if not exists(select 1 from pg_roles where rolname='anon') then create role anon nologin; end if;
-          if not exists(select 1 from pg_roles where rolname='authenticated') then create role authenticated nologin; end if;
-          if not exists(select 1 from pg_roles where rolname='service_role') then create role service_role nologin; end if;
-        end $$;
-      `], { timeout: 60000 });
+    if (native) {
+      nativeRuntime = new IsolatedNativePostgres();
+      await nativeRuntime.start();
+      nativeRuntime.sql('create role anon nologin; create role authenticated nologin; create role service_role nologin;');
+    } else {
+      const isLocalSupabase = container && /^supabase_db_[a-zA-Z0-9_-]+$/.test(container);
+      const isIsolatedQaServer = container && /^sett-self-service-xp-isolated-20261026(?:-supabase)?$/.test(container);
+      if (!isLocalSupabase && !isIsolatedQaServer) throw new Error("Only an approved local PostgreSQL Docker container is allowed.");
+      if (isIsolatedQaServer) {
+        await execAsync("docker", ["exec", container!, "psql", "-X", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c", `
+          do $$ begin
+            if not exists(select 1 from pg_roles where rolname='anon') then create role anon nologin; end if;
+            if not exists(select 1 from pg_roles where rolname='authenticated') then create role authenticated nologin; end if;
+            if not exists(select 1 from pg_roles where rolname='service_role') then create role service_role nologin; end if;
+          end $$;
+        `], { timeout: 60000 });
+      }
+      createdDatabase = true;
+      await execAsync("docker", ["exec", container, "createdb", "-U", "postgres", "-T", "template0", database], { timeout: 60000 });
     }
-    createdDatabase = true;
-    await execAsync("docker", ["exec", container, "createdb", "-U", "postgres", "-T", "template0", database], { timeout: 60000 });
     await query(readFileSync(`${process.cwd()}/supabase/tests/workout_library_recovery_fixture.sql`, "utf8"));
     const auth = readFileSync(`${process.cwd()}/supabase/migrations/20260718120000_harden_student_tenant_isolation.sql`, "utf8");
     const staff = auth.slice(auth.indexOf("create or replace function public.is_company_staff"), auth.indexOf("create or replace function public.is_student_company_staff"));
@@ -118,6 +128,7 @@ describe.skipIf(!container)("local PostgreSQL workout recovery", () => {
   });
   afterAll(async () => {
     await stopQueries();
+    if (nativeRuntime) expect(nativeRuntime.cleanup().cleanup).toBe(true);
     if (createdDatabase) await execAsync("docker", ["exec", container!, "dropdb", "-U", "postgres", "--if-exists", "--force", database], { timeout: 60000 });
   }, 65000);
 
