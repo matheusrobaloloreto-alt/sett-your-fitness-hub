@@ -60,10 +60,12 @@ function benchmarkInput(): PrescriptionInput {
 
 describe("BN Prescription Engine compute budget", () => {
   it("gera a carga máxima do Studio sem reprocessar o catálogo até esgotar o compute da Edge", () => {
-    const input = benchmarkInput();
-
-    generateTrainingProgram(input); // aquece o runtime/imports antes da medição
+    generateTrainingProgram(benchmarkInput()); // aquece o runtime/imports antes da medição
     const samples = Array.from({ length: 3 }, () => {
+      // Catálogo novo a cada amostra (montado fora da medição): cada requisição
+      // da Edge chega com um catálogo próprio, então caches por catálogo do motor
+      // não podem mascarar o custo real de uma geração a frio.
+      const input = benchmarkInput();
       const cpuStartedAt = process.cpuUsage();
       const startedAt = performance.now();
       const program = generateTrainingProgram(input);
