@@ -12,6 +12,11 @@ on:
 permissions:
   contents: read
 
+# Cancel superseded PR checks without canceling validation of main.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   LINT_BASELINE_WARNINGS: "44"
   TSC_BASELINE_ERRORS: "36"
