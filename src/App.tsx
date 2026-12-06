@@ -1,3 +1,4 @@
+import { AccessLookupError } from "@/components/AccessLookupError";
 import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { Toaster } from "@/components/ui/toaster";
 import { Toaster as Sonner } from "@/components/ui/sonner";
@@ -7,18 +8,22 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Routes, Route, Navigate, useParams } from "react-router-dom";
 import { AuthProvider, useAuth } from "@/hooks/useAuth";
 import { supabase } from "@/integrations/supabase/client";
+import { canAccessStudentWorkout } from "@/lib/studentAccess";
 import { ThemeProvider } from "@/contexts/ThemeContext";
 import { MasterProvider } from "@/contexts/MasterContext";
 import { ProtectedRoute } from "@/components/ProtectedRoute";
 import { FeatureRoute } from "@/components/FeatureRoute";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { RouteTransition } from "@/components/RouteTransition";
-import { AppLayout } from "@/components/AppLayout";
+import { WhatsAppChatRoute } from "@/components/WhatsAppChatRoute";
 import { StudentBnitoAssistantProvider } from "@/components/StudentBnitoAssistant";
+import { PasswordRecoveryBoundary } from "@/components/PasswordRecoveryBoundary";
 
 
 // Lazy load all pages
+const AppLayout = lazy(() => import("./components/AppLayout").then(({ AppLayout }) => ({ default: AppLayout })));
 const Auth = lazy(() => import("./pages/Auth"));
+const ResetPassword = lazy(() => import("./pages/ResetPassword"));
 const AdminDashboard = lazy(() => import("./pages/admin/AdminDashboard"));
 const PlansManager = lazy(() => import("./pages/admin/PlansManager"));
 const Portfolio = lazy(() => import("./pages/admin/Portfolio"));
@@ -30,10 +35,11 @@ const AnamnesisManager = lazy(() => import("./pages/admin/AnamnesisManager"));
 const AdminAgenda = lazy(() => import("./pages/admin/AdminAgenda"));
 const FinancialDashboard = lazy(() => import("./pages/admin/FinancialDashboard"));
 const WhatsAppSettings = lazy(() => import("./pages/admin/WhatsAppSettings"));
-const WhatsAppChat = lazy(() => import("./pages/admin/WhatsAppChat"));
+const ConnectionSettings = lazy(() => import("./pages/admin/ConnectionSettings"));
 const WhatsAppAutomation = lazy(() => import("./pages/admin/WhatsAppAutomation"));
 const WhatsAppTemplates = lazy(() => import("./pages/admin/WhatsAppTemplates"));
 const AppearanceSettings = lazy(() => import("./pages/admin/AppearanceSettings"));
+const ProductSettings = lazy(() => import("./pages/admin/ProductSettings"));
 const ExerciseLibrary = lazy(() => import("./pages/admin/ExerciseLibrary"));
 const WorkoutBuilder = lazy(() => import("./pages/admin/WorkoutBuilder"));
 const WorkoutLibrary = lazy(() => import("./pages/admin/WorkoutLibrary"));
@@ -53,9 +59,17 @@ const MasterDashboard = lazy(() => import("./pages/master/MasterDashboard"));
 const CompaniesManager = lazy(() => import("./pages/master/CompaniesManager"));
 const MasterAds = lazy(() => import("./pages/master/MasterAds"));
 const MasterAccount = lazy(() => import("./pages/master/MasterAccount"));
+const MasterBnContent = lazy(() => import("./pages/master/MasterBnContent"));
+const PlatformProductSettings = lazy(() => import("./pages/master/PlatformProductSettings"));
+const CompanyGovernance = lazy(() => import("./pages/admin/CompanyGovernance"));
+const OperationsWorkspace = lazy(() => import("./pages/admin/OperationsWorkspace"));
+const PlatformContentManager = lazy(() => import("./pages/master/PlatformContentManager"));
+const PublicCompanyInformation = lazy(() => import("./pages/PublicCompanyInformation"));
+const CompanySupportConsole = lazy(() => import("./pages/CompanySupportConsole"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 const PublicRegistration = lazy(() => import("./pages/PublicRegistration"));
 const PublicAnamnesis = lazy(() => import("./pages/PublicAnamnesis"));
+const PublicIntercycleAnamnesis = lazy(() => import("./pages/PublicIntercycleAnamnesis"));
 const PublicPayment = lazy(() => import("./pages/PublicPayment"));
 const StudentWorkout = lazy(() => import("./pages/student/StudentWorkout"));
 const StudentPortal = lazy(() => import("./pages/student/StudentPortal"));
@@ -80,9 +94,10 @@ const PageLoader = () => (
 
 
 function RootRoute() {
-  const { user, role, loading, signOut } = useAuth();
+  const { user, role, loading, signOut, accessLookupFailed } = useAuth();
   if (loading) return <PageLoader />;
   if (!user) return <Landing />;
+  if (accessLookupFailed) return <AccessLookupError />;
   if (role === "master") return <Navigate to="/master" replace />;
   if (role === "admin") return <Navigate to="/admin" replace />;
   if (role === "coordinator") return <Navigate to="/coordinator" replace />;
@@ -127,7 +142,7 @@ function StudentWorkoutAccessGuard({ children }: { children: ReactNode }) {
       setStatus("checking");
       const { data, error } = await supabase
         .from("students")
-        .select("id, user_id, company_id")
+        .select("id, user_id, company_id, status")
         .eq("id", studentId)
         .maybeSingle();
 
@@ -138,11 +153,14 @@ function StudentWorkoutAccessGuard({ children }: { children: ReactNode }) {
         return;
       }
 
-      const staffRoles = ["admin", "coordinator", "trainer"];
-      const canAccess =
-        role === "master" ||
-        (role === "student" && data.user_id === user.id) ||
-        (staffRoles.includes(role) && !!companyId && data.company_id === companyId);
+      const canAccess = canAccessStudentWorkout({
+        role,
+        userId: user.id,
+        companyId,
+        studentUserId: data.user_id,
+        studentCompanyId: data.company_id,
+        studentStatus: data.status,
+      });
 
       setStatus(canAccess ? "allowed" : "denied");
     }
@@ -173,16 +191,18 @@ const App = () => (
     <TooltipProvider>
       <Toaster />
       <Sonner />
-      <InstallPrompt />
       <BrowserRouter>
+        <InstallPrompt />
         <AuthProvider>
         <MasterProvider>
         <ThemeProvider>
         <ErrorBoundary>
         <Suspense fallback={<PageLoader />}>
         <StudentBnitoAssistantProvider>
+        <PasswordRecoveryBoundary>
         <Routes>
           <Route path="/auth" element={<RouteTransition><Auth /></RouteTransition>} />
+          <Route path="/auth/reset-password" element={<RouteTransition><ResetPassword /></RouteTransition>} />
           <Route path="/inscricao/:slug" element={<RouteTransition><PublicAnamnesis mode="pre-registration" /></RouteTransition>} />
           <Route path="/cadastro/:slug" element={<RouteTransition><PublicAnamnesis mode="pre-registration" /></RouteTransition>} />
           <Route path="/inscricao" element={<Navigate to="/cadastro/bn-performance-training" replace />} />
@@ -191,22 +211,31 @@ const App = () => (
           <Route path="/cadastro-fiscal/:token" element={<RouteTransition><PublicRegistration /></RouteTransition>} />
           <Route path="/anamnese/:studentId" element={<RouteTransition><PublicAnamnesis /></RouteTransition>} />
           <Route path="/anamnese-convite/:token" element={<RouteTransition><PublicAnamnesis /></RouteTransition>} />
+          <Route path="/anamnese-interciclos/:token" element={<RouteTransition><PublicIntercycleAnamnesis /></RouteTransition>} />
           <Route path="/pagamento/:token" element={<RouteTransition><PublicPayment /></RouteTransition>} />
+          <Route path="/empresa/:slug/:page" element={<RouteTransition><PublicCompanyInformation /></RouteTransition>} />
           <Route path="/aluno/treino/:studentId" element={<ProtectedRoute allowedRoles={["student", "admin", "coordinator", "trainer", "master"]}><StudentWorkoutAccessGuard><RouteTransition><StudentWorkout /></RouteTransition></StudentWorkoutAccessGuard></ProtectedRoute>} />
           <Route path="/aluno" element={<ProtectedRoute allowedRoles={["student"]}><RouteTransition><StudentPortal /></RouteTransition></ProtectedRoute>} />
           <Route path="/" element={<RouteTransition><RootRoute /></RouteTransition>} />
 
           {/* Persistent dashboard shell (sidebar + header) */}
           <Route element={<AppLayout />}>
+          <Route path="/suporte" element={<ProtectedRoute allowedRoles={["admin", "coordinator", "trainer", "master"]}><CompanySupportConsole /></ProtectedRoute>} />
           {/* Master Routes */}
           <Route path="/master" element={<ProtectedRoute allowedRoles={["master"]}><MasterDashboard /></ProtectedRoute>} />
           <Route path="/master/companies" element={<ProtectedRoute allowedRoles={["master"]}><CompaniesManager /></ProtectedRoute>} />
           <Route path="/master/ads" element={<ProtectedRoute allowedRoles={["master"]}><MasterAds /></ProtectedRoute>} />
           <Route path="/master/account" element={<ProtectedRoute allowedRoles={["master"]}><MasterAccount /></ProtectedRoute>} />
+          <Route path="/master/settings" element={<ProtectedRoute allowedRoles={["master"]}><PlatformProductSettings /></ProtectedRoute>} />
+          <Route path="/master/content" element={<ProtectedRoute allowedRoles={["master"]}><PlatformContentManager /></ProtectedRoute>} />
+          <Route path="/master/bn-content" element={<ProtectedRoute allowedRoles={["master"]}><MasterBnContent /></ProtectedRoute>} />
           <Route path="/master/exercises" element={<ProtectedRoute allowedRoles={["master"]}><ExerciseLibrary /></ProtectedRoute>} />
           <Route path="/master/biblioteca" element={<ProtectedRoute allowedRoles={["master"]}><Biblioteca /></ProtectedRoute>} />
 
           {/* Admin Routes */}
+          <Route path="/admin/settings" element={<ProtectedRoute allowedRoles={["admin"]}><ProductSettings /></ProtectedRoute>} />
+          <Route path="/admin/governance" element={<ProtectedRoute allowedRoles={["admin"]}><CompanyGovernance /></ProtectedRoute>} />
+          <Route path="/admin/operations" element={<ProtectedRoute allowedRoles={["admin"]}><OperationsWorkspace /></ProtectedRoute>} />
           <Route path="/admin" element={<FeatureRoute allowedRoles={["admin"]} requiredFeature="hasDashboard"><AdminDashboard /></FeatureRoute>} />
           <Route path="/admin/registration" element={<FeatureRoute allowedRoles={["admin"]} requiredFeature="hasRegistration"><RegistrationManager /></FeatureRoute>} />
           <Route path="/admin/anamnesis" element={<FeatureRoute allowedRoles={["admin"]} requiredFeature="hasAnamnesis"><AnamnesisManager /></FeatureRoute>} />
@@ -219,7 +248,7 @@ const App = () => (
           <Route path="/admin/agenda" element={<FeatureRoute allowedRoles={["admin"]} requiredFeature="hasAgenda"><AdminAgenda /></FeatureRoute>} />
           <Route path="/admin/financial" element={<FeatureRoute allowedRoles={["admin"]} requiredFeature="hasFinancial"><FinancialDashboard /></FeatureRoute>} />
           <Route path="/admin/whatsapp" element={<FeatureRoute allowedRoles={["admin"]} requiredFeature="hasWhatsApp"><WhatsAppSettings /></FeatureRoute>} />
-          <Route path="/admin/whatsapp-chat" element={<FeatureRoute allowedRoles={["admin"]} requiredFeature="hasWhatsApp"><WhatsAppChat /></FeatureRoute>} />
+          <Route path="/admin/whatsapp-chat" element={<FeatureRoute allowedRoles={["admin"]} requiredFeature="hasWhatsApp"><WhatsAppChatRoute fallbackPath="/admin" /></FeatureRoute>} />
           <Route path="/admin/whatsapp-crm" element={<Navigate to="/admin/whatsapp-chat" replace />} />
           <Route path="/admin/whatsapp-automation" element={<FeatureRoute allowedRoles={["admin"]} requiredFeature="hasAutomation"><WhatsAppAutomation /></FeatureRoute>} />
           <Route path="/admin/whatsapp-templates" element={<FeatureRoute allowedRoles={["admin"]} requiredFeature="hasWhatsApp"><WhatsAppTemplates /></FeatureRoute>} />
@@ -262,16 +291,17 @@ const App = () => (
           <Route path="/coordinator/studio" element={<FeatureRoute allowedRoles={["coordinator"]} requiredFeature="hasPrescription" requiredModule="exercises"><PrescriptionStudio /></FeatureRoute>} />
           <Route path="/coordinator/ia" element={<FeatureRoute allowedRoles={["coordinator"]} requiredFeature="hasPrescription" requiredModule="exercises"><CompanyOnboarding /></FeatureRoute>} />
           <Route path="/coordinator/avaliacao" element={<FeatureRoute allowedRoles={["coordinator"]} requiredFeature="hasPrescription" requiredModule="exercises"><FunctionalAssessment /></FeatureRoute>} />
-          <Route path="/coordinator/whatsapp" element={<FeatureRoute allowedRoles={["coordinator"]} requiredFeature="hasWhatsApp"><WhatsAppSettings /></FeatureRoute>} />
-          <Route path="/coordinator/whatsapp-chat" element={<FeatureRoute allowedRoles={["coordinator"]} requiredFeature="hasWhatsApp"><WhatsAppChat /></FeatureRoute>} />
+          <Route path="/coordinator/settings" element={<ProtectedRoute allowedRoles={["coordinator"]}><ConnectionSettings /></ProtectedRoute>} />
+          <Route path="/coordinator/whatsapp" element={<FeatureRoute allowedRoles={["coordinator"]} requiredFeature="hasWhatsApp" requiredModule="whatsapp"><WhatsAppSettings /></FeatureRoute>} />
+          <Route path="/coordinator/whatsapp-chat" element={<FeatureRoute allowedRoles={["coordinator"]} requiredFeature="hasWhatsApp" requiredModule="whatsapp"><WhatsAppChatRoute fallbackPath="/coordinator" /></FeatureRoute>} />
           <Route path="/coordinator/whatsapp-crm" element={<Navigate to="/coordinator/whatsapp-chat" replace />} />
-          <Route path="/coordinator/whatsapp-templates" element={<FeatureRoute allowedRoles={["coordinator"]} requiredFeature="hasWhatsApp"><WhatsAppTemplates /></FeatureRoute>} />
-          <Route path="/coordinator/whatsapp-automation" element={<FeatureRoute allowedRoles={["coordinator"]} requiredFeature="hasAutomation"><WhatsAppAutomation /></FeatureRoute>} />
+          <Route path="/coordinator/whatsapp-templates" element={<FeatureRoute allowedRoles={["coordinator"]} requiredFeature="hasWhatsApp" requiredModule="whatsapp"><WhatsAppTemplates /></FeatureRoute>} />
+          <Route path="/coordinator/whatsapp-automation" element={<FeatureRoute allowedRoles={["coordinator"]} requiredFeature="hasAutomation" requiredModule="whatsapp"><WhatsAppAutomation /></FeatureRoute>} />
 
           {/* Trainer Routes */}
           <Route path="/trainer" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasDashboard"><TrainerDashboard /></FeatureRoute>} />
-          <Route path="/trainer/registration" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasRegistration" requiredModule="registration"><RegistrationManager /></FeatureRoute>} />
-          <Route path="/trainer/anamnesis" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasAnamnesis" requiredModule="anamnesis"><AnamnesisManager /></FeatureRoute>} />
+          <Route path="/trainer/registration" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasRegistration"><RegistrationManager /></FeatureRoute>} />
+          <Route path="/trainer/anamnesis" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasAnamnesis"><AnamnesisManager /></FeatureRoute>} />
           <Route path="/trainer/questionarios" element={<Navigate to="/trainer/registration" replace />} />
           <Route path="/trainer/plans" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasPlans" requiredModule="plans"><PlansManager /></FeatureRoute>} />
           <Route path="/trainer/team" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasTeam" requiredModule="team"><TeamManager /></FeatureRoute>} />
@@ -279,7 +309,7 @@ const App = () => (
           <Route path="/trainer/carteira" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasStudents" requiredModule="students"><Portfolio /></FeatureRoute>} />
           <Route path="/trainer/students/:id" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasStudents" requiredModule="students"><StudentDetail /></FeatureRoute>} />
           <Route path="/trainer/agenda" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasAgenda" requiredModule="agenda"><AdminAgenda /></FeatureRoute>} />
-          <Route path="/trainer/financial" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasFinancial" requiredModule="financial"><FinancialDashboard /></FeatureRoute>} />
+          <Route path="/trainer/financial" element={<Navigate to="/trainer" replace />} />
           <Route path="/trainer/appearance" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasAppearance" requiredModule="appearance"><AppearanceSettings /></FeatureRoute>} />
           <Route path="/trainer/exercises" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasPrescription" requiredModule="exercises"><ExerciseLibrary /></FeatureRoute>} />
           <Route path="/trainer/biblioteca-treinos" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasPrescription" requiredModule="exercises"><WorkoutLibrary /></FeatureRoute>} />
@@ -290,15 +320,17 @@ const App = () => (
           <Route path="/trainer/studio" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasPrescription" requiredModule="exercises"><PrescriptionStudio /></FeatureRoute>} />
           <Route path="/trainer/ia" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasPrescription" requiredModule="exercises"><CompanyOnboarding /></FeatureRoute>} />
           <Route path="/trainer/avaliacao" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasPrescription" requiredModule="exercises"><FunctionalAssessment /></FeatureRoute>} />
-          <Route path="/trainer/whatsapp" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasWhatsApp"><WhatsAppSettings /></FeatureRoute>} />
-          <Route path="/trainer/whatsapp-chat" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasWhatsApp"><WhatsAppChat /></FeatureRoute>} />
+          <Route path="/trainer/settings" element={<ProtectedRoute allowedRoles={["trainer"]}><ConnectionSettings /></ProtectedRoute>} />
+          <Route path="/trainer/whatsapp" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasWhatsApp" requiredModule="whatsapp"><WhatsAppSettings /></FeatureRoute>} />
+          <Route path="/trainer/whatsapp-chat" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasWhatsApp" requiredModule="whatsapp"><WhatsAppChatRoute fallbackPath="/trainer" /></FeatureRoute>} />
           <Route path="/trainer/whatsapp-crm" element={<Navigate to="/trainer/whatsapp-chat" replace />} />
-          <Route path="/trainer/whatsapp-templates" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasWhatsApp"><WhatsAppTemplates /></FeatureRoute>} />
-          <Route path="/trainer/whatsapp-automation" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasAutomation"><WhatsAppAutomation /></FeatureRoute>} />
+          <Route path="/trainer/whatsapp-templates" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasWhatsApp" requiredModule="whatsapp"><WhatsAppTemplates /></FeatureRoute>} />
+          <Route path="/trainer/whatsapp-automation" element={<FeatureRoute allowedRoles={["trainer"]} requiredFeature="hasAutomation" requiredModule="whatsapp"><WhatsAppAutomation /></FeatureRoute>} />
           </Route>
 
           <Route path="*" element={<RouteTransition><NotFound /></RouteTransition>} />
         </Routes>
+        </PasswordRecoveryBoundary>
         </StudentBnitoAssistantProvider>
         </Suspense>
         </ErrorBoundary>

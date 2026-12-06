@@ -1,3 +1,5 @@
+import { readForIds, readPages } from "@/lib/pagedRead";
+import { PORTFOLIO_TRAINER_COLUMN } from "@/lib/studentRoster";
 import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { Trash2, UserPlus, Shield, KeyRound, Plus, Eye, EyeOff, Pencil, Users, BarChart3, CalendarPlus, ListChecks } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
@@ -20,6 +22,8 @@ import { ptBR } from "date-fns/locale";
 import { Textarea } from "@/components/ui/textarea";
 import { businessDateYmd } from "@/lib/businessDate";
 import { filterMaterializedWorkouts } from "@/lib/workoutPresence";
+import { canRoleUseModule } from "@/lib/rolePermissionPolicy";
+import CompanyOperatorConsole from "@/components/master/CompanyOperatorConsole";
 import {
   buildManualSessionSummary,
   resolveManualPerformanceTrainerId,
@@ -47,7 +51,7 @@ interface TrainerPerformance {
   user_id: string;
   full_name: string;
   role: string;
-  activeStudents: number;
+  portfolioStudents: number;
   sessionsByMonth: Record<string, number>; // ciclos entregues por mês: "YYYY-MM" -> count
   scheduledByMonth: Record<string, number>; // ciclos previstos na agenda por mês
   manualByMonth: Record<string, number>; // treinos avulsos registrados fora da agenda
@@ -118,7 +122,6 @@ export default function TeamManager() {
   const [editUserEmail, setEditUserEmail] = useState("");
   const [editAuthExists, setEditAuthExists] = useState<boolean | undefined>(undefined);
   const [editRoles, setEditRoles] = useState<string[]>([]);
-  const [editFullDashboard, setEditFullDashboard] = useState(false);
 
   // Performance tab
   const [trainerPerformance, setTrainerPerformance] = useState<TrainerPerformance[]>([]);
@@ -153,20 +156,31 @@ export default function TeamManager() {
   const { user, companyId, role } = useAuth();
   const { viewingCompany, isViewingCompany } = useMaster();
   const effectiveCompanyId = role === "master" ? (isViewingCompany ? viewingCompany?.id : null) : companyId;
+  const teamScope=useRef({companyId:effectiveCompanyId,generation:0,alive:true});
+  if(teamScope.current.companyId!==effectiveCompanyId){teamScope.current.alive=false;teamScope.current={companyId:effectiveCompanyId,generation:teamScope.current.generation+1,alive:true};}
+  const [loadedTeamCompany,setLoadedTeamCompany]=useState<string|null>(null);
   // Aba Atividade: só admin/master enxergam entradas/saídas/tempo online dos colaboradores.
   const isAdminViewer = role === "admin" || role === "master";
   const [activityRows, setActivityRows] = useState<Array<{ user_id: string; full_name: string; sessions: number; totalMinutes: number; last_activity: string | null }>>([]);
   const [activityLoading, setActivityLoading] = useState(false);
+  const [activityError, setActivityError] = useState("");
+  const activityRequest = useRef(0);
+  const performanceRequest = useRef(0);
+  const [performanceError, setPerformanceError] = useState("");
   const loadActivity = async () => {
     if (!effectiveCompanyId || !isAdminViewer) return;
-    setActivityLoading(true);
+    const scope = teamScope.current, request = ++activityRequest.current;
+    const current = () => scope === teamScope.current && scope.alive && request === activityRequest.current;
+    setActivityLoading(true); setActivityError("");
     try {
       const cutoff = new Date(Date.now() - 30 * 86400000).toISOString();
-      const { data: sessions } = await (supabase as any)
+      const { data: sessions, error: sessionsError } = await (supabase as any)
         .from("staff_sessions")
         .select("user_id, started_at, last_seen_at, ended_at")
         .eq("company_id", effectiveCompanyId)
         .gte("started_at", cutoff);
+      if (!current()) return;
+      if (sessionsError) throw sessionsError;
       const byUser = new Map<string, { sessions: number; totalMinutes: number; last: number }>();
       (sessions || []).forEach((s: any) => {
         const start = new Date(s.started_at).getTime();
@@ -194,38 +208,29 @@ export default function TeamManager() {
         || a.full_name.localeCompare(b.full_name, "pt-BR")
       ));
       setActivityRows(rows);
-    } catch { setActivityRows([]); } // tabela pode ainda não existir
-    setActivityLoading(false);
+    } catch { if (current()) { setActivityRows([]); setActivityError("Não foi possível carregar a atividade."); } }
+    finally { if (current()) setActivityLoading(false); }
   };
   const { isEnabled, togglePermission, loading: permLoading } = useManageRolePermissions(effectiveCompanyId);
 
-  useEffect(() => {
-    if (effectiveCompanyId) loadTeam();
-  }, [effectiveCompanyId]);
-
-  const loadTeam = async () => {
+  const [teamLoading, setTeamLoading] = useState(false);
+  const [teamError, setTeamError] = useState("");
+  const [enrichmentError, setEnrichmentError] = useState("");
+  const loadTeam = useCallback(async () => {
     if (!effectiveCompanyId) return;
+    const scope=teamScope.current,generation=++scope.generation;
+    const current=()=>scope===teamScope.current && scope.alive && scope.generation===generation;
 
-    const { data: teamData, error: teamError } = await supabase.functions.invoke("manage-team-member", {
-      body: { action: "list-members", company_id: effectiveCompanyId },
-    });
-
-    if (!teamError && teamData && Array.isArray(teamData.members)) {
-      setMembers(teamData.members);
-      setAvailableUsers(Array.isArray(teamData.available_users) ? teamData.available_users : []);
-      return;
-    }
-
-    if (teamError) {
-      console.warn("Falling back to client-side team load", teamError.message);
-    }
-
+    setTeamLoading(true); setTeamError(""); setEnrichmentError("");
+    try {
     // Get company members first for isolation
-    const { data: companyMembers } = await supabase
+    const { data: companyMembers, error: membershipError } = await supabase
       .from("company_members")
       .select("user_id")
       .eq("company_id", effectiveCompanyId);
+    if(!current())return;
 
+    if (membershipError) throw membershipError;
     if (!companyMembers || companyMembers.length === 0) {
       setMembers([]);
       setAvailableUsers([]);
@@ -234,19 +239,21 @@ export default function TeamManager() {
 
     const companyUserIds = companyMembers.map((m) => m.user_id);
 
-    const { data: roles } = await supabase
+    const { data: roles, error: rolesError } = await supabase
       .from("user_roles")
       .select("user_id, role")
       .in("user_id", companyUserIds);
 
-    if (!roles) return;
+    if (!current()) return;
+    if (rolesError || !roles) throw rolesError || new Error();
 
     const userIds = [...new Set(roles.map((r) => r.user_id))];
-    const { data: profiles } = await supabase
+    const { data: profiles, error: profilesError } = await supabase
       .from("profiles")
       .select("user_id, full_name")
       .in("user_id", userIds);
 
+    if (profilesError) throw profilesError;
     const grouped: Record<string, TeamMember> = {};
     // Build a map of all roles per user
     const rolesByUser = new Map<string, string[]>();
@@ -271,13 +278,19 @@ export default function TeamManager() {
       grouped[r.user_id].roles.push(r.role);
     }
     const membersList = Object.values(grouped);
+    let enrichedMembers = membersList;
+
+    if (!current()) return;
+    setMembers(membersList); setLoadedTeamCompany(effectiveCompanyId); setTeamLoading(false);
 
     // Fetch emails via edge function
     if (membersList.length > 0) {
       try {
-        const { data: emailData } = await supabase.functions.invoke("manage-team-member", {
-          body: { action: "list-emails", user_ids: membersList.map((m) => m.user_id) },
+        const { data: emailData, error: enrichmentError } = await supabase.functions.invoke("manage-team-member", {
+          body: { action: "list-emails", company_id: effectiveCompanyId, user_ids: membersList.map((m) => m.user_id) },
         });
+        if (enrichmentError || !emailData || (!Array.isArray(emailData.emails) && !Array.isArray(emailData.accounts))) throw enrichmentError || new Error("Dados de conta indisponíveis");
+        if (!current()) return;
         const emailMap = new Map<string, string>(
           (emailData?.emails ?? []).map((entry: { user_id: string; email: string }) => [entry.user_id, entry.email]),
         );
@@ -297,20 +310,23 @@ export default function TeamManager() {
             last_sign_in_at: string | null;
           }) => [account.user_id, account]),
         );
-        membersList.forEach((member) => {
+        enrichedMembers = membersList.map((member) => {
           const account = accountMap.get(member.user_id);
-          member.email = account?.email ?? emailMap.get(member.user_id) ?? undefined;
-          member.auth_exists = account?.auth_exists ?? (emailMap.has(member.user_id) ? true : undefined);
-          member.email_confirmed = account?.email_confirmed;
-          member.banned = account?.banned;
-          member.last_sign_in_at = account?.last_sign_in_at;
+          return { ...member,
+            email: account?.email ?? emailMap.get(member.user_id) ?? undefined,
+            auth_exists: account?.auth_exists ?? (emailMap.has(member.user_id) ? true : undefined),
+            email_confirmed: account?.email_confirmed,
+            banned: account?.banned,
+            last_sign_in_at: account?.last_sign_in_at,
+          };
         });
       } catch (e) {
-        console.error("Failed to fetch emails", e);
+        if (current()) setEnrichmentError("Equipe carregada; dados de login e e-mail indisponíveis.");
       }
     }
 
-    setMembers(membersList);
+    if(!current())return;
+    setMembers(enrichedMembers);setLoadedTeamCompany(effectiveCompanyId);
 
     // Available users: only from this company
     const { data: companyProfiles } = await supabase
@@ -318,10 +334,20 @@ export default function TeamManager() {
       .select("user_id, full_name")
       .in("user_id", companyUserIds);
 
-    if (companyProfiles) setAvailableUsers(companyProfiles);
-  };
+    if (companyProfiles && current()) setAvailableUsers(companyProfiles);
+    } catch { if (current()) setTeamError("Não foi possível carregar a equipe."); }
+    finally { if (current()) setTeamLoading(false); }
+  }, [effectiveCompanyId]);
 
   // Compute months in selected range
+  useEffect(() => {
+    const scope=teamScope.current;scope.alive=true;setMembers([]);setAvailableUsers([]);setLoadedTeamCompany(null);
+    setTrainerPerformance([]); setActivityRows([]); setActivityError(""); setPerformanceError("");
+    setTeamError(""); setEnrichmentError(""); setTeamLoading(false); setPerfLoading(false); setActivityLoading(false);
+    if (effectiveCompanyId) void loadTeam();
+    return()=>{scope.alive=false;scope.generation++;};
+  }, [effectiveCompanyId, loadTeam]);
+
   const performanceMonths = useMemo(() => {
     const months: { key: string; label: string; start: string; end: string }[] = [];
     let start = parse(startMonth, "yyyy-MM", new Date());
@@ -344,13 +370,18 @@ export default function TeamManager() {
 
   const loadPerformance = useCallback(async () => {
     if (!effectiveCompanyId) return;
-    setPerfLoading(true);
+    const scope = teamScope.current, request = ++performanceRequest.current;
+    const current = () => scope === teamScope.current && scope.alive && request === performanceRequest.current;
+    setPerfLoading(true); setPerformanceError("");
+    try {
 
-    const { data: companyMembers } = await supabase
+    const { data: companyMembers, error: membershipError } = await supabase
       .from("company_members")
       .select("user_id")
       .eq("company_id", effectiveCompanyId);
 
+    if (!current()) return;
+    if (membershipError) throw membershipError;
     if (!companyMembers || companyMembers.length === 0) {
       setTrainerPerformance([]);
       setPerfLoading(false);
@@ -359,12 +390,14 @@ export default function TeamManager() {
 
     const companyUserIds = companyMembers.map((m) => m.user_id);
 
-    const { data: memberRoles } = await supabase
+    const { data: memberRoles, error: rolesError } = await supabase
       .from("user_roles")
       .select("user_id, role")
       .in("role", ["trainer", "coordinator", "admin"])
       .in("user_id", companyUserIds);
 
+    if (!current()) return;
+    if (rolesError) throw rolesError;
     if (!memberRoles || memberRoles.length === 0) {
       setTrainerPerformance([]);
       setPerfLoading(false);
@@ -386,23 +419,22 @@ export default function TeamManager() {
     const rangeStart = performanceMonths[0].start;
     const rangeEnd = performanceMonths[performanceMonths.length - 1].end;
 
-    const [profilesRes, studentsRes, historyRes] = await Promise.all([
+    const [profilesRes, students, history] = await Promise.all([
       supabase.from("profiles").select("user_id, full_name").in("user_id", trainerIds),
-      supabase.from("students").select("id, full_name, assigned_trainer_id")
-        .eq("company_id", effectiveCompanyId),
-      (supabase as any).from("trainer_assignments_history")
+      readPages((from, to) => supabase.from("students").select("id, company_id, full_name, assigned_trainer_id")
+        .eq("company_id", effectiveCompanyId).order("id").range(from, to)),
+      readPages<TrainerAssignmentPeriod>((from, to) => (supabase as any).from("trainer_assignments_history")
         .select("student_id, trainer_id, assigned_at, unassigned_at")
-        .eq("company_id", effectiveCompanyId)
-        .is("deleted_at", null), // P17 — exclui períodos removidos do cálculo de performance
+        .eq("company_id", effectiveCompanyId).is("deleted_at", null).order("id").range(from, to)),
     ]);
 
+    if (!current()) return;
+    if (profilesRes.error || students.some(student => student.company_id !== effectiveCompanyId)) throw new Error();
     const profiles = profilesRes.data || [];
-    const students = studentsRes.data || [];
-    const history = (historyRes.data || []) as TrainerAssignmentPeriod[];
     const studentNameById = new Map(students.map((student) => [student.id, student.full_name]));
     const studentIds = students.map((s) => s.id);
     const activeTrainerIds = new Set(trainerIds);
-    const currentTrainerByStudent = new Map(students.map((student) => [student.id, student.assigned_trainer_id]));
+    const currentTrainerByStudent = new Map(students.map((student) => [student.id, student[PORTFOLIO_TRAINER_COLUMN]]));
 
     // Helper: who was the trainer of `studentId` at instant `date`?
     const trainerAt = (studentId: string, date: Date): string | null => {
@@ -415,80 +447,42 @@ export default function TeamManager() {
       });
     };
 
-    // 1) Manual/off-app completed sessions (workout_id is null). These are shown apart
-    // from agenda cycles so the performance numbers match the Agenda view.
-    let manualSessions: {
-      id: string;
-      student_id: string;
-      completed_at: string | null;
-      notes: string | null;
-      exercises_summary: unknown;
-    }[] = [];
-    let scheduledCycles: { cycle_id: string; student_id: string; start_date: string }[] = [];
-    let prescribedCycles: { cycle_id: string; student_id: string; start_date: string }[] = [];
-
-    if (studentIds.length > 0) {
-      const { data: sessRes } = await supabase
-        .from("workout_sessions")
-        .select("id, student_id, completed_at, workout_id, notes, exercises_summary")
-        .eq("status", "completed")
-        .is("workout_id", null)
-        .in("student_id", studentIds)
-        .gte("completed_at", rangeStart)
-        .lte("completed_at", rangeEnd);
-      manualSessions = (sessRes || []).map((s) => ({
-        id: s.id,
-        student_id: s.student_id,
-        completed_at: s.completed_at,
-        notes: s.notes,
-        exercises_summary: s.exercises_summary,
-      }));
-
-      const { data: enrolls } = await supabase
-        .from("enrollments")
-        .select("id, student_id")
-        .in("student_id", studentIds);
-      const enrollmentIds = (enrolls || []).map((e) => e.id);
-      const enrollStudent = new Map((enrolls || []).map((e) => [e.id, e.student_id]));
-
-      if (enrollmentIds.length > 0) {
-        const { data: cycles } = await supabase
-          .from("training_cycles")
-          .select("id, enrollment_id, start_date, status, prescribed_offline_at")
-          .in("enrollment_id", enrollmentIds)
-          .in("status", ["active", "pending", "completed"])
-          .gte("start_date", rangeStart.slice(0, 10))
-          .lte("start_date", rangeEnd.slice(0, 10));
-
-        const cycleIds = (cycles || []).map((c) => c.id);
-        if (cycleIds.length > 0) {
-          const { data: workouts } = await supabase
-            .from("workouts")
-            .select("cycle_id, exercises")
-            .is("superseded_at", null)
-            .in("cycle_id", cycleIds);
-          const cyclesWithWorkout = new Set(filterMaterializedWorkouts(workouts || []).map((w) => w.cycle_id));
-          scheduledCycles = (cycles || []).map((c) => ({
-            cycle_id: c.id,
-            student_id: enrollStudent.get(c.enrollment_id) as string,
-            start_date: c.start_date,
-          })).filter((c) => Boolean(c.student_id));
-
-          prescribedCycles = (cycles || [])
-            .filter((c) => cyclesWithWorkout.has(c.id) || c.prescribed_offline_at)
-            .map((c) => ({
-              cycle_id: c.id,
-              student_id: enrollStudent.get(c.enrollment_id) as string,
-              start_date: c.start_date,
-            }))
-            .filter((c) => Boolean(c.student_id));
-        }
-      }
-    }
+    // Keep historical performance separate from the current portfolio count.
+    const [manualSessions, enrollments] = await Promise.all([
+      readForIds(studentIds, (ids, from, to) => supabase.from("workout_sessions")
+        .select("id, student_id, completed_at, notes, exercises_summary")
+        .eq("company_id", effectiveCompanyId)
+        .eq("status", "completed").is("workout_id", null).in("student_id", ids)
+        .gte("completed_at", rangeStart).lte("completed_at", rangeEnd)
+        .order("id").range(from, to)),
+      readForIds(studentIds, (ids, from, to) => supabase.from("enrollments")
+        .select("id, student_id").eq("company_id", effectiveCompanyId)
+        .in("student_id", ids).order("id").range(from, to)),
+    ]);
+    if (!current()) return;
+    const enrollStudent = new Map(enrollments.map(enrollment => [enrollment.id, enrollment.student_id]));
+    const cycles = await readForIds(enrollments.map(enrollment => enrollment.id), (ids, from, to) =>
+      supabase.from("training_cycles").select("id, enrollment_id, start_date, prescribed_offline_at")
+        .eq("company_id", effectiveCompanyId).in("enrollment_id", ids)
+        .in("status", ["active", "pending", "completed"])
+        .gte("start_date", rangeStart.slice(0, 10)).lte("start_date", rangeEnd.slice(0, 10))
+        .order("id").range(from, to));
+    if (!current()) return;
+    const workouts = await readForIds(cycles.map(cycle => cycle.id), (ids, from, to) => supabase.from("workouts")
+      .select("cycle_id, exercises").is("superseded_at", null)
+      .in("cycle_id", ids).order("id").range(from, to));
+    if (!current()) return;
+    const cyclesWithWorkout = new Set(filterMaterializedWorkouts(workouts).map(workout => workout.cycle_id));
+    const scheduledCycles = cycles.flatMap(cycle => {
+      const studentId = cycle.enrollment_id && enrollStudent.get(cycle.enrollment_id);
+      return studentId && cycle.start_date
+        ? [{ studentId, startDate: cycle.start_date, delivered: cyclesWithWorkout.has(cycle.id) || Boolean(cycle.prescribed_offline_at) }]
+        : [];
+    });
 
     const performance: TrainerPerformance[] = trainerIds.map((tid) => {
       const profile = profiles.find((p) => p.user_id === tid);
-      const trainerStudents = students.filter((s) => s.assigned_trainer_id === tid);
+      const trainerStudents = students.filter((s) => s[PORTFOLIO_TRAINER_COLUMN] === tid);
 
       const sessionsByMonth: Record<string, number> = {};
       const scheduledByMonth: Record<string, number> = {};
@@ -502,24 +496,15 @@ export default function TeamManager() {
       let totalManual = 0;
       const manualDetails: ManualPerformanceSession[] = [];
 
-      // Attribute scheduled cycles using historical trainer at cycle start_date.
-      // This is the denominator that should match the Agenda prescription events.
-      for (const c of scheduledCycles) {
-        const cycleDate = new Date(c.start_date);
-        if (trainerAt(c.student_id, cycleDate) !== tid) continue;
+      // Attribute scheduled and delivered cycles to the trainer at the start date.
+      for (const cycle of scheduledCycles) {
+        const cycleDate = new Date(cycle.startDate);
+        if (trainerAt(cycle.studentId, cycleDate) !== tid) continue;
         const key = format(cycleDate, "yyyy-MM");
-        if (scheduledByMonth[key] !== undefined) {
-          scheduledByMonth[key]++;
-          totalScheduled++;
-        }
-      }
-
-      // Attribute prescribed cycles using historical trainer at cycle start_date
-      for (const c of prescribedCycles) {
-        const cycleDate = new Date(c.start_date);
-        if (trainerAt(c.student_id, cycleDate) !== tid) continue;
-        const key = format(cycleDate, "yyyy-MM");
-        if (sessionsByMonth[key] !== undefined) {
+        if (scheduledByMonth[key] === undefined) continue;
+        scheduledByMonth[key]++;
+        totalScheduled++;
+        if (cycle.delivered) {
           sessionsByMonth[key]++;
           total++;
         }
@@ -558,7 +543,7 @@ export default function TeamManager() {
         user_id: tid,
         full_name: profile?.full_name || "Sem nome",
         role: roleMap.get(tid) || "trainer",
-        activeStudents: trainerStudents.length,
+        portfolioStudents: trainerStudents.length,
         sessionsByMonth,
         scheduledByMonth,
         manualByMonth,
@@ -570,12 +555,14 @@ export default function TeamManager() {
       };
     });
 
+    if (!current()) return;
     // Cache for history dialog
     setAllCompanyTrainers(profiles.map((p) => ({ user_id: p.user_id, full_name: p.full_name || "Sem nome" })));
     setAllCompanyStudents(students.map((s) => ({ id: s.id, full_name: s.full_name })));
 
     setTrainerPerformance(performance);
-    setPerfLoading(false);
+    } catch { if (current()) { setTrainerPerformance([]); setPerformanceError("Não foi possível carregar a performance."); } }
+    finally { if (current()) setPerfLoading(false); }
   }, [effectiveCompanyId, performanceMonths]);
 
   const openManualDialog = (trainer: TrainerPerformance) => {
@@ -873,17 +860,7 @@ export default function TeamManager() {
     setEditUserEmail(member.email || "");
     setEditAuthExists(member.auth_exists);
     setEditRoles([...member.roles]);
-    setEditFullDashboard(false);
     setEditDialogOpen(true);
-    if (!effectiveCompanyId) return;
-    const { data } = await supabase
-      .from("staff_permissions" as any)
-      .select("enabled")
-      .eq("company_id", effectiveCompanyId)
-      .eq("user_id", member.user_id)
-      .eq("permission", "company_dashboard_full")
-      .maybeSingle();
-    setEditFullDashboard((data as { enabled?: boolean } | null)?.enabled === true);
   };
 
   const toggleEditRole = (role: string) => {
@@ -918,19 +895,6 @@ export default function TeamManager() {
     }
     for (const roleToAdd of rolesToAdd) {
       await supabase.from("user_roles").insert({ user_id: editUserId, role: roleToAdd as Role });
-    }
-    if (effectiveCompanyId && user) {
-      const { error: permissionError } = await supabase.rpc("set_staff_permission", {
-        _company_id: effectiveCompanyId,
-        _user_id: editUserId,
-        _permission: "company_dashboard_full",
-        _enabled: editRoles.includes("trainer") && editFullDashboard,
-      });
-      if (permissionError) {
-        setLoading(false);
-        toast({ title: "Papéis salvos, mas a visão empresarial falhou", description: permissionError.message, variant: "destructive" });
-        return;
-      }
     }
     setLoading(false);
     toast({ title: "Membro atualizado!" });
@@ -1147,15 +1111,16 @@ export default function TeamManager() {
                     {editRoles.includes("trainer") && (
                       <div className="flex items-start justify-between gap-4 rounded-lg border border-border bg-background p-3">
                         <div>
-                          <Label htmlFor="trainer-company-dashboard" className="font-sans">Visão completa da empresa</Label>
+                          <Label htmlFor="trainer-company-dashboard" className="font-sans">Dashboard da empresa</Label>
                           <p className="mt-1 text-xs text-muted-foreground font-sans">
-                            Concessão individual: permite ver matrículas e alertas de toda a empresa. Não altera os demais treinadores.
+                            Disponível automaticamente para treinadores como visualização, sem liberar permissões administrativas.
                           </p>
                         </div>
                         <Switch
                           id="trainer-company-dashboard"
-                          checked={editFullDashboard}
-                          onCheckedChange={setEditFullDashboard}
+                          checked
+                          disabled
+                          aria-readonly="true"
                         />
                       </div>
                     )}
@@ -1169,10 +1134,10 @@ export default function TeamManager() {
               <div className="space-y-3">
                 {members.map((m) => (
                   <Card key={m.user_id} className="bg-card border-border">
-                    <CardContent className="flex items-center justify-between pt-6">
-                      <div className="flex items-center gap-3">
-                        <Shield className="h-5 w-5 text-muted-foreground" />
-                        <div>
+                    <CardContent className="flex min-w-0 flex-col items-stretch justify-between gap-3 pt-6 sm:flex-row sm:items-center">
+                      <div className="flex min-w-0 items-center gap-3">
+                        <Shield className="h-5 w-5 shrink-0 text-muted-foreground" />
+                        <div className="min-w-0 break-words [overflow-wrap:anywhere]">
                         <p className="text-foreground font-sans font-medium">{m.full_name}</p>
                           {m.email && <p className="text-muted-foreground text-xs font-sans">{m.email}</p>}
                           {!m.email && <p className="text-muted-foreground text-xs font-sans">{m.user_id.slice(0, 8)}...</p>}
@@ -1181,7 +1146,7 @@ export default function TeamManager() {
                           )}
                         </div>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex max-w-full flex-wrap items-center gap-2 sm:justify-end">
                         {m.auth_exists === true && (
                           <Badge variant="outline" className="text-success border-success/40">Acesso ativo</Badge>
                         )}
@@ -1213,7 +1178,9 @@ export default function TeamManager() {
                     </CardContent>
                   </Card>
                 ))}
-                {members.length === 0 && (
+                {enrichmentError && <p role="status">{enrichmentError}<Button onClick={loadTeam}>Tentar novamente</Button></p>}
+                {(!effectiveCompanyId || teamLoading || teamError) && <p role={teamError ? "alert" : "status"}>{!effectiveCompanyId ? "Selecione uma empresa." : teamError || "Carregando equipe..."}{teamError && <Button onClick={loadTeam}>Tentar novamente</Button>}</p>}
+                {effectiveCompanyId && !teamLoading && !teamError && members.length === 0 && (
                   <p className="text-muted-foreground font-sans text-center py-12">Nenhum membro na equipe</p>
                 )}
               </div>
@@ -1222,6 +1189,7 @@ export default function TeamManager() {
 
           {/* ====== TAB: Permissões ====== */}
           <TabsContent value="permissions">
+            {effectiveCompanyId && <CompanyOperatorConsole key={effectiveCompanyId} companyId={effectiveCompanyId} canManage={isAdminViewer} members={loadedTeamCompany===effectiveCompanyId?members:[]} />}
             <Card className="bg-card border-border">
               <CardContent className="pt-6">
                 <p className="text-sm text-muted-foreground font-sans mb-6">
@@ -1248,10 +1216,14 @@ export default function TeamManager() {
                             <td className="py-3 px-2 font-sans text-foreground">{mod.label}</td>
                             {PERMISSION_ROLES.map((r) => (
                               <td key={r.key} className="text-center py-3 px-4">
-                                <Switch
-                                  checked={isEnabled(r.key, mod.key)}
-                                  onCheckedChange={() => handleTogglePermission(r.key, mod.key)}
-                                />
+                                {canRoleUseModule(r.key, mod.key) ? (
+                                  <Switch
+                                    checked={isEnabled(r.key, mod.key)}
+                                    onCheckedChange={() => handleTogglePermission(r.key, mod.key)}
+                                  />
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">Não disponível</span>
+                                )}
                               </td>
                             ))}
                           </tr>
@@ -1290,7 +1262,7 @@ export default function TeamManager() {
                 </CardContent>
               </Card>
 
-              {perfLoading ? (
+              {!effectiveCompanyId ? <p>Selecione uma empresa.</p> : performanceError ? <p role="alert">{performanceError}</p> : perfLoading ? (
                 <div className="flex justify-center py-12">
                   <div className="h-8 w-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
                 </div>
@@ -1319,9 +1291,9 @@ export default function TeamManager() {
                                 </Badge>
                               )}
 	                           </div>
-                           <Badge variant="secondary" className="gap-1 shrink-0">
+                           <Badge variant="secondary" className="gap-1 shrink-0" title="Cadastros atribuídos hoje, incluindo inativos">
                              <Users className="h-3 w-3" />
-                             {t.activeStudents}
+                             {t.portfolioStudents} alunos na carteira total
                            </Badge>
                          </div>
                        </CardHeader>
@@ -1587,7 +1559,7 @@ export default function TeamManager() {
                   </p>
                 </CardHeader>
                 <CardContent>
-                  {activityLoading ? (
+                  {!effectiveCompanyId ? <p>Selecione uma empresa.</p> : activityError ? <p role="alert">{activityError}<Button onClick={loadActivity}>Tentar novamente</Button></p> : activityLoading ? (
                     <p className="text-sm text-muted-foreground font-sans py-6 text-center">Carregando...</p>
                   ) : activityRows.length === 0 ? (
                     <p className="text-sm text-muted-foreground font-sans py-6 text-center">

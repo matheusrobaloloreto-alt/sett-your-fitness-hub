@@ -2,28 +2,29 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 describe("student workout video integration", () => {
-  it("keeps the library YouTube id when enriching a prescribed exercise", () => {
-    const source = readFileSync("src/pages/student/StudentWorkout.tsx", "utf8");
-    expect(source).toContain("youtube_video_id: lib.youtube_video_id ?? null");
-    expect(source).not.toContain("youtube_video_id: null,");
-  });
+  // Library enrichment and prescribed-video precedence are exercised with the
+  // mounted StudentWorkout in StudentWorkout.test.tsx.
 
-  it("routes warmup previews through the canonical portal viewer and fallback", () => {
+  it("keeps the dormant warmup component ready for canonical videos without rendering it in the portal", () => {
     const portal = readFileSync("src/pages/student/StudentPortal.tsx", "utf8");
     const warmup = readFileSync("src/components/student/WarmupGuide.tsx", "utf8");
+    const player = readFileSync("src/components/student/ExerciseVideoPlayer.tsx", "utf8");
+    const helpers = readFileSync("src/lib/exerciseVideoPlayer.ts", "utf8");
+    const hook = readFileSync("src/hooks/useExerciseVideo.ts", "utf8");
     const warmupMatches = readFileSync("src/lib/warmupVideoMatches.ts", "utf8");
-    expect(portal).toContain("onVideoPlay={openVideoForExercise}");
-    expect(portal).toContain("libraryExercises={warmupVideoExercises}");
+    expect(portal).not.toContain("<WarmupGuide");
     expect(portal).not.toContain("exercises={selectedWorkout.exercises}");
-    expect(portal).toContain(".from(\"exercise_library\")");
-    expect(portal).toContain(".in(\"name\", WARMUP_VIDEO_LIBRARY_NAMES)");
-    expect(portal.indexOf("if (ex.video_path)")).toBeLessThan(portal.indexOf("if (ex.video_url)"));
-    expect(portal.indexOf("if (ex.video_url)")).toBeLessThan(portal.indexOf("if (ex.youtube_video_id)"));
-    expect(portal).toContain('supabase.functions.invoke("youtube-exercise-video"');
-    expect(portal).toContain('type: "unavailable"');
-    expect(warmup).toContain("exerciseThumb(exercise)");
+    expect(hook.indexOf("if (exercise.video_path)")).toBeLessThan(hook.indexOf("if (exercise.video_url || exercise.youtube_video_id)"));
+    expect(hook).toContain('supabase.functions.invoke("youtube-exercise-video"');
+    expect(hook).toContain('type: "unavailable"');
+    expect(helpers).toContain("youtube-nocookie.com/embed");
+    expect(helpers).toContain("playlist: videoId");
+    expect(player).toContain("autoPlay");
+    expect(player).toContain("playsInline");
+    expect(warmup).toContain("exerciseThumb(linkedVideo)");
     expect(warmup).toContain('loading="lazy"');
-    expect(warmup).toContain("Demonstrações do aquecimento");
+    expect(warmup).not.toContain("Demonstrações do aquecimento");
+    expect(warmup).toContain("warmupInstruction(label)");
     expect(warmupMatches).toContain("WARMUP_VIDEO_MATCHES");
     expect(warmupMatches).toContain("Dead bug de ativação");
     expect(warmup).not.toMatch(/<video|<iframe/);

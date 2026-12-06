@@ -53,7 +53,8 @@ describe("registration funnel safety contracts", () => {
       "type RegistrationLink",
     );
 
-    expect(convertSource).toContain("createRegistrationLink(req, studentId)");
+    expect(convertSource).toContain("'convert_lead_to_fiscal_atomic'");
+    expect(convertSource).not.toMatch(/\.from\(|\.insert\(|\.update\(|\.upsert\(/);
     expect(convertSource).not.toContain("sendRegistrationLink(");
     expect(convertSource).toContain("messageSent: false");
   });
@@ -61,7 +62,7 @@ describe("registration funnel safety contracts", () => {
   it("does not use the automatic send-link action from the Kanban UI", () => {
     expect(managerSource).not.toContain('action: "send-link"');
     expect(managerSource).toContain("Abrir conversa sem enviar");
-    expect(managerSource).toContain("Copiar mensagem");
+    expect(managerSource).toContain("Copiar roteiro");
   });
 
   it("keeps profile, chat and pre-registration as independent card actions", () => {

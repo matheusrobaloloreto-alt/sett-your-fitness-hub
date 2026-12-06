@@ -61,6 +61,55 @@ describe("SETT integration contracts", () => {
     expect(studio).toMatch(/anamnese[,:]/);
   });
 
+  it("keeps integrated generation bound to the selected persisted cycle without rewriting cycle dates", () => {
+    const studio = source("src/pages/admin/PrescriptionStudio.tsx");
+    expect(studio).toContain("selectDefaultPrescriptionScheduleCycle(rows, new Date(`${businessDateYmd()}T12:00:00`))");
+    expect(studio).toContain("setSelectedCycleId(preferred?.id || \"\")");
+    expect(studio).toContain("selectPreviousPrescriptionCycle(scheduleCycles, cycle)");
+    expect(studio).toContain("isPrescriptionHistoryBeforeTarget(row, firstTarget, scheduleCycles)");
+    expect(studio).toContain("training_cycle_id: cycle.id");
+    const generation = studio.slice(studio.indexOf("async function generate("), studio.indexOf("async function saveCardioDraft("));
+    expect(generation).not.toContain("publishStrengthDraftToStudent(");
+    expect(generation).toContain("draft_only: true");
+    expect(generation).toContain("expected_cycle_start: cycle.start_date, expected_cycle_end: cycle.end_date");
+    expect(studio).toContain("publishStrengthDraftToStudent({");
+    expect(studio).toContain("draftVersion: draft.draftVersion");
+    expect(studio).toContain('.eq("studio_strength_draft", true).eq("status", "draft")');
+    expect(studio).toContain("start_date: cycle.start_date");
+    expect(studio).toContain("end_date: cycle.end_date");
+    expect(studio).not.toMatch(/from\("training_cycles"\)[\s\S]{0,160}\.update\(/);
+  });
+
+  it("loads integrated prescription schedule read-only from persisted cycles", () => {
+    const studio = source("src/pages/admin/PrescriptionStudio.tsx");
+    expect(studio).not.toContain('rpc("sync_prescription_cycles"');
+    expect(studio).toContain('.from("enrollments")');
+    expect(studio).toContain('.from("training_cycles")');
+    expect(studio).toContain('.from("workouts")');
+    expect(studio).toContain('.from("prescription_bundles")');
+    expect(studio).toContain('.is("superseded_at", null)');
+    expect(studio).toContain('.in("status", ["active", "scheduled"])');
+    expect(studio).toContain('workoutQuery = workoutQuery.eq("company_id", companyId)');
+    expect(studio).toContain('bundleQuery = bundleQuery.eq("company_id", companyId)');
+    expect(studio).toContain("filterMaterializedWorkouts(workoutRows || [])");
+    expect(studio).toContain("has_workouts: workoutCycleIds.has(cycle.id)");
+    expect(studio).toContain("has_bundle: bundleCycleIds.has(cycle.id)");
+    expect(studio).toContain("setScheduleCycles([])");
+    expect(studio).toContain("Boolean(scheduleLoadError)");
+    expect(studio).toContain("A matrícula vigente ainda não possui ciclos persistidos");
+    expect(studio).toContain("PrescriptionStudio schedule load failed");
+  });
+
+  it("only links generated cardio and nutrition in the integrated publication transaction", () => {
+    const studio = source("src/pages/admin/PrescriptionStudio.tsx");
+    expect(studio).toContain("studio_modalities_draft: true");
+    expect(studio).toContain("captureGeneratedCardioPlan(");
+    expect(studio).toContain("modalityVersions.nutricao");
+    expect(studio).toContain("publishIntegratedStudioDraft(");
+    expect(studio).not.toContain("updateBundleRunningPlanPointer");
+    expect(studio).not.toMatch(/await linkBundleItem\(modality, "running_plan"/);
+  });
+
   it("clears Studio anamnesis on student changes and separates loading, error, and unanswered states", () => {
     const studio = source("src/pages/admin/PrescriptionStudio.tsx");
     expect(studio).toContain("const [anamneseLoading, setAnamneseLoading]");
@@ -79,7 +128,8 @@ describe("SETT integration contracts", () => {
     const whatsapp = source("src/pages/admin/WhatsAppChat.tsx");
     expect(whatsapp).toContain("matchesWhatsAppStatusFilter");
     expect(whatsapp).toContain("selectPrescriptionEnrollment");
-    expect(whatsapp).toContain("selectPreferredVisibleCycle");
+    expect(whatsapp).toContain("selectStudentWorkoutCycleWindow");
+    expect(whatsapp).toContain("carried_over_cycle_id");
     expect(whatsapp).toContain("scheduleStudentDataRefresh");
     expect(whatsapp).toContain('document.addEventListener("visibilitychange"');
     expect(whatsapp).toMatch(/if \(requestId === studentDataRequestRef\.current\) \{\s*setStudentContexts\(\{\}\);\s*setChatLabels\(\{\}\);/);

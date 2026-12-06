@@ -9,6 +9,8 @@
 import { useState, useEffect, useMemo } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
+import { resolveStudioAnamnesis } from "@/lib/preRegistrationData";
+import { separateCurrentPain, splitLegacyClinicalHistory } from "../../../supabase/functions/_shared/effective-anamnesis";
 import { useMaster } from "@/contexts/MasterContext";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -24,13 +26,12 @@ import {
   Loader2, CheckCircle2, Circle, AlertCircle, Dumbbell, Activity,
   ChevronDown, ChevronUp, ClipboardCheck, MessageCircle,
 } from "lucide-react";
-import { BnitoContextButton } from "@/components/BnitoFloatingAssistant";
 import { useAssistantName } from "@/hooks/useAssistantName";
 import {
   buildBnitoOrchestrationPlan,
   buildPrescriptionIntegration,
   formatPrescriptionIntegrationSummary,
-} from "@/lib/prescriptionIntegration";
+} from "../../../supabase/functions/_shared/prescription/integration";
 import { emitBenitoProductEvent } from "@/lib/benitoProductEvents";
 
 interface Student { id: string; full_name: string; }
@@ -94,13 +95,20 @@ async function describeInvokeFailure(
   return { message: body?.error || data?.error || e?.message || "Falha na geração." };
 }
 
-export default function UnifiedPrescriber() {
+interface UnifiedPrescriberProps {
+  embeddedStudentId?: string;
+}
+
+export default function UnifiedPrescriber({ embeddedStudentId }: UnifiedPrescriberProps = {}) {
   const assistantName = useAssistantName();
   const [companyId, setCompanyId]   = useState<string | null>(null);
   const [students, setStudents]     = useState<Student[]>([]);
   const [studentId, setStudentId]   = useState("");
   const [anamnese, setAnamnese]     = useState<Anamnese>(DEFAULT_ANAMNESE);
   const [anamneseId, setAnamneseId] = useState<string | null>(null);
+  const [anamneseRevision, setAnamneseRevision] = useState<string | null>(null);
+  const [legacyPain, setLegacyPain] = useState<string>();
+  const [currentPain, setCurrentPain] = useState<unknown>();
   const [assessmentExists, setAssessmentExists] = useState(false);
   const [assessment, setAssessment] = useState<any>(null);
   const [modalities, setModalities] = useState<Set<Modality>>(new Set(["musculacao"]));
@@ -117,6 +125,11 @@ export default function UnifiedPrescriber() {
   const { companyId: authCompanyId, role } = useAuth();
   const { viewingCompany, isViewingCompany } = useMaster();
   const effectiveCompanyId = role === "master" ? (isViewingCompany ? viewingCompany?.id ?? null : null) : authCompanyId ?? null;
+  const isEmbedded = Boolean(embeddedStudentId);
+
+  useEffect(() => {
+    if (embeddedStudentId) setStudentId(embeddedStudentId);
+  }, [embeddedStudentId]);
 
   useEffect(() => {
     if (!effectiveCompanyId) { setCompanyId(null); setStudents([]); return; }
@@ -129,12 +142,27 @@ export default function UnifiedPrescriber() {
   }, [effectiveCompanyId]);
 
   useEffect(() => {
-    if (!studentId) return;
+    if (!studentId || !companyId) return;
+    let active = true;
+    setAnamneseId(null);
+    setAnamneseRevision(null);
+    setLegacyPain(undefined);
+    setCurrentPain(undefined);
+    setAnamnese(DEFAULT_ANAMNESE);
     (async () => {
-      const { data } = await supabase.from("student_anamneses")
-        .select("*").eq("student_id", studentId).maybeSingle();
+      const { data, error: loadError } = await supabase.from("student_anamneses")
+        .select("*").eq("student_id", studentId).eq("company_id", companyId).maybeSingle();
+      if (!active) return;
+      if (loadError) {
+        setError("Não foi possível carregar a anamnese para edição.");
+        return;
+      }
       if (data) {
         setAnamneseId(data.id);
+        setAnamneseRevision(data.updated_at);
+        const clinical = splitLegacyClinicalHistory(data.injuries);
+        setLegacyPain(clinical.currentPain);
+        setCurrentPain(separateCurrentPain(data).current_pain);
         setAnamnese({
           age: data.age?.toString() ?? "",
           body_fat_percent: data.body_fat_percent?.toString() ?? "",
@@ -157,7 +185,7 @@ export default function UnifiedPrescriber() {
           cardio_goal: data.cardio_goal ?? "",
           stress_score: data.stress_score?.toString() ?? "",
           sleep_quality: data.sleep_quality?.toString() ?? "",
-          injuries: data.injuries ?? "",
+          injuries: String(clinical.injuries ?? ""),
           notes: data.notes ?? "",
         });
       } else {
@@ -165,14 +193,16 @@ export default function UnifiedPrescriber() {
         setAnamnese(DEFAULT_ANAMNESE);
       }
       const { data: assess } = await supabase.from("functional_assessments")
-        .select("id, assessment_json, report_text, created_at")
+        .select("id, assessment_json, report_text, created_at").eq("status", "completed")
         .eq("student_id", studentId)
         .order("created_at", { ascending: false })
         .limit(1).maybeSingle();
+      if (!active) return;
       setAssessment(assess);
       setAssessmentExists(!!assess);
     })();
-  }, [studentId]);
+    return () => { active = false; };
+  }, [studentId, companyId]);
 
   useEffect(() => {
     if (modalities.has("corrida")) setOpen(o => ({ ...o, cardio: true }));
@@ -186,9 +216,12 @@ export default function UnifiedPrescriber() {
     return next;
   });
   const student = students.find(s => s.id === studentId);
-  const assessmentContext = assessment?.assessment_json
-    ? { ...assessment.assessment_json, report_text: assessment.report_text, id: assessment.id, created_at: assessment.created_at }
-    : null;
+  const assessmentContext = useMemo(
+    () => assessment?.assessment_json
+      ? { ...assessment.assessment_json, report_text: assessment.report_text, id: assessment.id, created_at: assessment.created_at }
+      : null,
+    [assessment],
+  );
   const prescriptionIntegration = useMemo(
     () => buildPrescriptionIntegration({
       anamnese: anamneseId ? { ...anamnese, id: anamneseId } : anamnese,
@@ -223,15 +256,22 @@ export default function UnifiedPrescriber() {
       cardio_goal: anamnese.cardio_goal,
       stress_score: anamnese.stress_score ? Number(anamnese.stress_score) : null,
       sleep_quality: anamnese.sleep_quality ? Number(anamnese.sleep_quality) : null,
-      injuries: anamnese.injuries, notes: anamnese.notes,
+      injuries: [anamnese.injuries, legacyPain && `Dor atual: ${legacyPain}`].filter(Boolean).join(" | "),
+      notes: anamnese.notes,
     };
     if (anamneseId) {
-      await supabase.from("student_anamneses").update(payload).eq("id", anamneseId);
-      return anamneseId;
+      const update = supabase.from("student_anamneses").update(payload)
+        .eq("id", anamneseId).eq("company_id", companyId).eq("student_id", studentId);
+      const guarded = anamneseRevision == null ? update.is("updated_at", null) : update.eq("updated_at", anamneseRevision);
+      const { data, error: updateError } = await guarded.select("id, updated_at").maybeSingle();
+      if (updateError || !data) throw new Error(updateError?.message || "A anamnese mudou. Reabra o aluno antes de editar.");
+      setAnamneseRevision(data.updated_at);
+      return data.id;
     }
-    const { data, error: e } = await supabase.from("student_anamneses").insert(payload).select("id").single();
+    const { data, error: e } = await supabase.from("student_anamneses").insert(payload).select("id, updated_at").single();
     if (e) throw new Error(e.message);
     setAnamneseId(data.id);
+    setAnamneseRevision(data.updated_at);
     return data.id;
   }
 
@@ -313,9 +353,10 @@ export default function UnifiedPrescriber() {
 
     try {
       const savedAnamneseId = await saveAnamnese();
+      const effectiveAnamnesis = await resolveStudioAnamnesis({ studentId, companyId });
 
       const { data: latestAssessment } = await supabase
-        .from("functional_assessments").select("id, assessment_json, report_text, created_at")
+        .from("functional_assessments").select("id, assessment_json, report_text, created_at").eq("status", "completed")
         .eq("student_id", studentId).order("created_at", { ascending: false })
         .limit(1).maybeSingle();
       const assessmentJson = latestAssessment?.assessment_json;
@@ -328,7 +369,7 @@ export default function UnifiedPrescriber() {
           }
         : null;
       const integrationCtx = buildPrescriptionIntegration({
-        anamnese: { ...anamnese, id: savedAnamneseId },
+        anamnese: effectiveAnamnesis,
         assessment: assessmentCtx,
         assessmentId: latestAssessment?.id,
         assessmentCreatedAt: latestAssessment?.created_at,
@@ -353,7 +394,7 @@ export default function UnifiedPrescriber() {
               sport: anamnese.sport,
             } : null,
             assessment_context: assessmentCtx,
-            anamnese_context: { ...anamnese, id: savedAnamneseId },
+            anamnese_context: effectiveAnamnesis,
             prescription_integration: integrationCtx,
             bnito_orchestration: orchestrationCtx,
           },
@@ -367,7 +408,7 @@ export default function UnifiedPrescriber() {
         startPrescriptionReview();
         const validation = await validateStrengthPlan(
           strengthPlan,
-          { ...anamnese, id: savedAnamneseId },
+          effectiveAnamnesis,
           assessmentCtx,
         );
         if (validation?.status === "blocked" || (validation?.blockers || []).length > 0) {
@@ -407,7 +448,7 @@ export default function UnifiedPrescriber() {
               })) ?? [],
             } : null,
             assessment_context: assessmentCtx,
-            anamnese_context: { ...anamnese, id: savedAnamneseId },
+            anamnese_context: effectiveAnamnesis,
             prescription_integration: integrationCtx,
             bnito_orchestration: orchestrationCtx,
           },
@@ -467,11 +508,6 @@ export default function UnifiedPrescriber() {
           {label}
           {open[id] ? <ChevronUp className="h-4 w-4 opacity-50" /> : <ChevronDown className="h-4 w-4 opacity-50" />}
         </button>
-        <BnitoContextButton
-          label={`prescricao integrada: ${label}`}
-          context={`Secao ${label} dentro da prescricao integrada. Campos atuais ajudam a IA a decidir objetivo, carga, restricoes e modalidade.`}
-          question={`Como devo preencher e interpretar a secao ${label} para uma prescricao mais segura?`}
-        />
       </div>
       {open[id] && <div className="px-4 pb-4 pt-2 grid gap-3 grid-cols-2 md:grid-cols-3 border-t border-line">{children}</div>}
     </div>
@@ -518,41 +554,32 @@ export default function UnifiedPrescriber() {
         <div>
           <p className="text-eyebrow">Prescrição</p>
           <div className="flex items-center gap-2">
-            <h1 className="font-display text-3xl">Prescrição Integrada com IA</h1>
-            <BnitoContextButton
-              label="prescricao integrada com IA"
-              context="Fluxo que junta anamnese, avaliacao funcional, musculacao e corrida em uma prescricao sincronizada."
-              question="Me ajuda a decidir se devo gerar musculacao, corrida ou ambos para este aluno?"
-            />
+            <h1 className="font-display text-3xl">Prescrição</h1>
           </div>
           <p className="text-sm text-muted-foreground">Anamnese única · IAs em sequência · periodização sincronizada</p>
         </div>
 
-        <Card>
-          <CardHeader className="pb-3">
-            <CardTitle className="flex items-center gap-2 text-base">
-              Aluno
-              <BnitoContextButton
-                label="aluno da prescricao integrada"
-                context="Selecao de aluno para carregar anamnese e avaliacao funcional antes da geracao integrada."
-                question="O que devo conferir neste aluno antes de gerar uma prescricao integrada?"
-                className="ml-auto"
-              />
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <SS value={studentId} onChange={setStudentId} opts={[["", "Selecione..."], ...students.map(s => [s.id, s.full_name])]} />
-            {anamneseId && <p className="text-xs text-navy mt-1">Anamnese salva carregada — edite se necessário.</p>}
-            {studentId && (
-              <p className="text-xs text-muted-foreground mt-1 flex items-center gap-1">
-                <ClipboardCheck className="h-3 w-3" />
-                {assessmentExists
-                  ? "Avaliação funcional disponível — será usada como contexto."
-                  : "Sem avaliação funcional. Gere uma na aba Avaliação Funcional para refinar a prescrição."}
-              </p>
-            )}
-          </CardContent>
-        </Card>
+        {!isEmbedded && (
+          <Card>
+            <CardHeader className="pb-3">
+              <CardTitle className="flex items-center gap-2 text-base">
+                Aluno
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <SS value={studentId} onChange={setStudentId} opts={[["", "Selecione..."], ...students.map(s => [s.id, s.full_name])]} />
+              {anamneseId && <p className="text-xs text-navy mt-1">Anamnese salva carregada — edite se necessário.</p>}
+              {studentId && (
+                <p className="text-xs text-muted-foreground mt-1 flex items-center gap-1">
+                  <ClipboardCheck className="h-3 w-3" />
+                  {assessmentExists
+                    ? "Avaliação funcional disponível — será usada como contexto."
+                    : "Sem avaliação funcional. Gere uma na aba Avaliação Funcional para refinar a prescrição."}
+                </p>
+              )}
+            </CardContent>
+          </Card>
+        )}
 
         {studentId && (
           <>
@@ -560,12 +587,6 @@ export default function UnifiedPrescriber() {
               <CardHeader className="pb-3">
                 <CardTitle className="flex items-center gap-2 text-base">
                   Anamnese
-                  <BnitoContextButton
-                    label="anamnese da prescricao integrada"
-                    context="Campos de objetivo, nivel, restricoes, endurance, frequencia, equipamento e saude usados por todas as IAs."
-                    question="Quais pontos desta anamnese podem mudar a montagem do treino?"
-                    className="ml-auto"
-                  />
                 </CardTitle>
                 <p className="text-xs text-muted-foreground">Preenchida uma vez — usada por todas as IAs selecionadas.</p>
               </CardHeader>
@@ -581,9 +602,12 @@ export default function UnifiedPrescriber() {
                     <SS value={anamnese.activity_level} onChange={(v: string) => set("activity_level", v)}
                       opts={[["sedentario","Sedentário"],["leve","Leve"],["moderado","Moderado"],["muito_ativo","Muito ativo"],["extremo","Extremo"]]} />
                   </F>
-                  <F label="Lesões / restrições" span="col-span-2 md:col-span-3">
-                    <Textarea className="text-sm min-h-[60px]" value={anamnese.injuries} onChange={(e: any) => set("injuries", e.target.value)} placeholder="Ex: dor lombar EVA 2, ombro D sensível" />
+                  <F label="Histórico de lesões / restrições" span="col-span-2 md:col-span-3">
+                    <Textarea className="text-sm min-h-[60px]" value={anamnese.injuries} onChange={(e: any) => set("injuries", e.target.value)} placeholder="Ex: cirurgia anterior no ombro" />
                   </F>
+                  {currentPain != null && <F label="Dor atual registrada" span="col-span-2 md:col-span-3">
+                    <p className="text-sm">{currentPain === false ? "Não relatada" : String(currentPain)}</p>
+                  </F>}
                 </Section>
 
                 <Section id="training" label="Treino">
@@ -630,12 +654,6 @@ export default function UnifiedPrescriber() {
                   <Badge variant={prescriptionIntegration.readiness.status === "pronto" ? "default" : "outline"} className="text-xs">
                     {prescriptionIntegration.readiness.status}
                   </Badge>
-                  <BnitoContextButton
-                    label="resultado integrado da prescricao"
-                    context="Resumo tecnico que cruza anamnese, avaliacao funcional, objetivo, restricoes e regras para gerar musculacao/corrida."
-                    question="Revise este resultado integrado e aponte cuidados para a prescricao."
-                    className="ml-auto"
-                  />
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-3 text-sm">
@@ -676,12 +694,6 @@ export default function UnifiedPrescriber() {
                 <CardTitle className="flex items-center gap-2 text-base">
                   Orquestração {assistantName}
                   <Badge variant="outline" className="text-xs">6 semanas</Badge>
-                  <BnitoContextButton
-                    label="orquestracao BNITO integrada"
-                    context="BNITO coordena os agentes de musculacao, corrida e nutricao em 6 semanas, com mudanca de estimulo a cada 2 semanas."
-                    question="Revise esta periodizacao e me diga se os blocos estao coerentes com o aluno."
-                    className="ml-auto"
-                  />
                 </CardTitle>
               </CardHeader>
               <CardContent className="grid gap-2 text-xs text-muted-foreground md:grid-cols-3">
@@ -699,12 +711,6 @@ export default function UnifiedPrescriber() {
               <CardHeader className="pb-3">
                 <CardTitle className="flex items-center gap-2 text-base">
                   Quais prescrições gerar?
-                  <BnitoContextButton
-                    label="modalidades da prescricao"
-                    context="Escolha entre musculacao e corrida/cardio, considerando interferencia, objetivo e restricoes."
-                    question="Com base em objetivo, rotina e restricoes, quais prescricoes devo gerar e como sincronizar?"
-                    className="ml-auto"
-                  />
                 </CardTitle>
               </CardHeader>
               <CardContent>

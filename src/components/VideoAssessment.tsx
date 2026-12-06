@@ -5,17 +5,19 @@
 //
 // Props: studentId, companyId, onComplete(assessmentId)
 // ============================================================================
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useMemo } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import type { Json } from "@/integrations/supabase/types";
 import { Loader2, Video, Camera, Plus, X, Save, Sparkles, RefreshCw, SkipBack, SkipForward, Eye, Maximize2 } from "lucide-react";
-import { BnitoContextButton } from "@/components/BnitoFloatingAssistant";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/lib/studioUi";
 import { toast } from "sonner";
 import { generateAssessmentPDF } from "@/lib/generatePDFs";
+import { loadCompanyPDFMeta } from '@/lib/prescription/pdfMeta';
+import { fetchCompanyAssessmentProtocol, defaultAssessmentProtocol, resolveAssessmentCapture, type AssessmentProtocolRecord } from '@/lib/prescription/companyAssessmentProtocol';
 import { saveStudentFile } from "@/lib/studentFiles";
 import { sendPdfToStudentWhatsApp } from "@/lib/sendStudentMedia";
 import type { WhatsAppAssessmentVideoHandoff } from "@/lib/whatsappAssessmentHandoff";
+import { resolveWhatsAppAssessmentVideoBlob } from "@/lib/whatsappAssessmentVideo";
 
 type JsonObject = { [key: string]: Json | undefined };
 
@@ -24,6 +26,7 @@ interface SupabaseErrorLike {
 }
 
 interface FunctionalAssessmentInsert {
+  id: string;
   student_id: string;
   company_id: string;
   queixa_principal: string | null;
@@ -37,6 +40,7 @@ interface FunctionalAssessmentInsert {
 }
 
 interface AssessmentFrameInsert {
+  id: string;
   assessment_id: string;
   company_id: string;
   frame_index: number;
@@ -47,6 +51,16 @@ interface AssessmentFrameInsert {
   edited: boolean;
 }
 
+interface AssessmentCompletionQuery {
+  eq(column: string, value: string): AssessmentCompletionQuery;
+  select(columns: string): { single(): Promise<{ data: { id: string } | null; error: SupabaseErrorLike | null }> };
+}
+
+interface AssessmentReadQuery {
+  eq(column: string, value: string | number): AssessmentReadQuery;
+  maybeSingle(): Promise<{ data: { id: string } | null; error: SupabaseErrorLike | null }>;
+}
+
 interface VideoDbClient {
   storage: {
     from(bucket: string): {
@@ -54,6 +68,10 @@ interface VideoDbClient {
     };
   };
   from(table: "functional_assessments"): {
+    select(columns: string): AssessmentReadQuery;
+    update(row: { status: "completed" }): {
+      eq(column: string, value: string): AssessmentCompletionQuery;
+    };
     insert(row: FunctionalAssessmentInsert): {
       select(columns: string): {
         single(): Promise<{ data: { id: string } | null; error: SupabaseErrorLike | null }>;
@@ -61,6 +79,7 @@ interface VideoDbClient {
     };
   };
   from(table: "assessment_frames"): {
+    select(columns: string): AssessmentReadQuery;
     insert(row: AssessmentFrameInsert): Promise<{ error: SupabaseErrorLike | null }>;
   };
 }
@@ -120,7 +139,7 @@ const PROTOCOL_PRESETS = {
     fractions: [0.12, 0.22, 0.34, 0.46, 0.58, 0.70, 0.82, 0.92],
   },
 } as const;
-type AutoProtocol = keyof typeof PROTOCOL_PRESETS;
+type AutoProtocol = keyof typeof PROTOCOL_PRESETS | 'company';
 type AnnotationTool = "line" | "circle";
 const VISTAS = Array.from(new Set([
   ...POSTURE_OHS_VISTAS,
@@ -183,125 +202,6 @@ interface AiFunctionalAssessmentResponse {
   frame_findings?: AiFrameFinding[];
 }
 
-interface WhatsAppFetchMediaResponse {
-  base64?: string | null;
-  mimetype?: string | null;
-  mediaUrl?: string | null;
-}
-
-function base64VideoBlob(base64: string, mimeType: string): Blob {
-  const bytes = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
-  return new Blob([bytes], { type: mimeType });
-}
-
-async function fetchVideoBlob(url: string): Promise<Blob> {
-  const response = await fetch(url, { credentials: "omit" });
-  if (!response.ok) throw new Error(`Falha ao baixar o vídeo (HTTP ${response.status}).`);
-  const blob = await response.blob();
-  if (blob.type && !blob.type.startsWith("video/")) {
-    throw new Error("A mídia recebida não é um vídeo válido.");
-  }
-  return blob;
-}
-
-async function resolveWhatsAppAssessmentVideoBlob({
-  handoff,
-  companyId,
-  studentId,
-}: {
-  handoff: WhatsAppAssessmentVideoHandoff;
-  companyId: string;
-  studentId: string;
-}): Promise<Blob> {
-  if (handoff.studentId !== studentId) {
-    throw new Error("Este vídeo pertence a outro aluno. Volte à conversa correta e tente novamente.");
-  }
-
-  const { data: chat, error: chatError } = await supabase
-    .from("whatsapp_chats")
-    .select("id, company_id, student_id, remote_jid")
-    .eq("id", handoff.chatId)
-    .eq("company_id", companyId)
-    .eq("student_id", studentId)
-    .maybeSingle();
-  if (chatError || !chat) {
-    throw new Error("A conversa não pertence a este aluno ou a esta empresa.");
-  }
-
-  const { data: message, error: messageError } = await supabase
-    .from("whatsapp_messages")
-    .select("id, chat_id, company_id, source, type, media_type, media_url, media_storage_path, message_id_external, sender_id")
-    .eq("id", handoff.messageId)
-    .eq("chat_id", handoff.chatId)
-    .eq("company_id", companyId)
-    .maybeSingle();
-  if (messageError || !message) {
-    throw new Error("A mensagem de vídeo não foi encontrada nesta conversa.");
-  }
-  if (handoff.messageExternalId && message.message_id_external && handoff.messageExternalId !== message.message_id_external) {
-    throw new Error("A identidade da mensagem mudou. Reabra o vídeo na conversa e tente novamente.");
-  }
-  if (message.source !== "incoming") {
-    throw new Error("Somente vídeos recebidos do aluno podem iniciar esta avaliação.");
-  }
-  if (message.type !== "video" && !message.media_type?.startsWith("video/")) {
-    throw new Error("A mensagem selecionada não contém um vídeo.");
-  }
-
-  const storagePath = message.media_storage_path;
-  if (handoff.mediaStoragePath && storagePath && handoff.mediaStoragePath !== storagePath) {
-    throw new Error("A referência do vídeo mudou. Reabra a mensagem e tente novamente.");
-  }
-  if (storagePath) {
-    const expectedPrefix = `${companyId}/${handoff.chatId}/`;
-    if (!storagePath.startsWith(expectedPrefix)) {
-      throw new Error("O vídeo não está vinculado à conversa selecionada.");
-    }
-    const { data: storedVideo, error: storageError } = await supabase.storage
-      .from("whatsapp-media")
-      .download(storagePath);
-    if (!storageError && storedVideo) {
-      if (storedVideo.type && !storedVideo.type.startsWith("video/")) {
-        throw new Error("O arquivo armazenado não é um vídeo válido.");
-      }
-      return storedVideo;
-    }
-  }
-
-  if (message.message_id_external) {
-    const { data: fetched, error: fetchError } = await supabase.functions.invoke<WhatsAppFetchMediaResponse>("whatsapp-manager", {
-      body: {
-        action: "fetch-media",
-        companyId,
-        chatId: handoff.chatId,
-        messageDbId: handoff.messageId,
-        messageId: message.message_id_external,
-        remoteJid: message.sender_id || chat.remote_jid,
-        fromMe: false,
-        mimeType: message.media_type,
-      },
-    });
-    if (!fetchError && fetched?.mediaUrl) {
-      try {
-        return await fetchVideoBlob(fetched.mediaUrl);
-      } catch {
-        // Em navegadores que bloqueiam o fetch da signed URL, usa o base64
-        // autenticado retornado pela mesma função como último fallback.
-      }
-    }
-    if (!fetchError && fetched?.base64) {
-      const mimeType = fetched.mimetype || message.media_type || "video/mp4";
-      if (!mimeType.startsWith("video/")) throw new Error("A mídia recuperada não é um vídeo.");
-      return base64VideoBlob(fetched.base64, mimeType);
-    }
-  }
-
-  // A URL é o último recurso e vem da linha validada no banco. O valor do
-  // history.state nunca é usado para apontar para outra mídia.
-  if (message.media_url) return fetchVideoBlob(message.media_url);
-
-  throw new Error("Não foi possível recuperar o vídeo. Tente novamente ou reabra a mídia no WhatsApp.");
-}
 
 export default function VideoAssessment({ studentId, companyId, assessmentContext, onComplete, initialWhatsAppVideo, onInitialVideoConsumed }: {
   studentId: string;
@@ -313,6 +213,12 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
   onInitialVideoConsumed?: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const saveInFlight = useRef(false);
+  // Keep acknowledged frame writes on a retry in this mounted editor. A changed
+  // report/video starts a separate pending assessment without deleting evidence.
+  const pendingAssessment = useRef<{
+    id: string; created: boolean; completed: boolean; signature: string; blobs: Blob[]; frameIds: string[]; savedFrames: Set<number>;
+  } | null>(null);
   const [videoLoaded, setVideoLoaded] = useState(false);
   const [initialVideoLoading, setInitialVideoLoading] = useState(false);
   const [initialVideoError, setInitialVideoError] = useState("");
@@ -326,6 +232,21 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
   const [aiReportText, setAiReportText] = useState("");
   const [aiFrameFindings, setAiFrameFindings] = useState<AiFrameFinding[]>([]);
   const [autoProtocol, setAutoProtocol] = useState<AutoProtocol>("posture_ohs");
+  const [companyProtocol, setCompanyProtocol] = useState<AssessmentProtocolRecord | null>(null);
+  const [protocolLoading, setProtocolLoading] = useState(true);
+  const [protocolError, setProtocolError] = useState('');
+  useEffect(() => {
+    let active = true;
+    setCompanyProtocol(null); setProtocolLoading(true); setProtocolError(''); setAutoProtocol('posture_ohs');
+    setFrames([]); setAiAnalysis(null); setAiReportText('');
+    void fetchCompanyAssessmentProtocol(companyId).then(record => {
+      if (!active) return;
+      setCompanyProtocol(record); if (record.version > 0) setAutoProtocol('company');
+    }).catch(reason => { if (active) setProtocolError(reason instanceof Error ? reason.message : 'Falha ao carregar protocolo da empresa.'); })
+      .finally(() => { if (active) setProtocolLoading(false); });
+    return () => { active = false; };
+  }, [companyId]);
+  const companyCapture = useMemo(() => resolveAssessmentCapture(companyProtocol?.protocol || defaultAssessmentProtocol()), [companyProtocol]);
   const [previewFrame, setPreviewFrame] = useState<Frame | null>(null);
   const [annotationTool, setAnnotationTool] = useState<AnnotationTool>("line");
   const annotationCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -334,7 +255,9 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
   const annotationDrawingRef = useRef(false);
   const annotationStartRef = useRef<{ x: number; y: number } | null>(null);
   const initialVideoRequestRef = useRef(0);
-  const activeProtocol = PROTOCOL_PRESETS[autoProtocol];
+  const activeProtocol = autoProtocol === 'company' ? companyCapture : PROTOCOL_PRESETS[autoProtocol];
+  const isCompanyView = (vista: string) => autoProtocol === 'company' && companyCapture.vistas.includes(vista);
+  const companyViewLabel = (vista: string) => isCompanyView(vista) ? companyCapture.labels[companyCapture.vistas.indexOf(vista)] : vista;
   // Entrega do laudo: popup "enviar para o aluno" após salvar a avaliação.
   const [deliverOpen, setDeliverOpen] = useState(false);
   const [deliverBlob, setDeliverBlob] = useState<Blob | null>(null);
@@ -618,10 +541,11 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
 
   async function handleProtocolChange(nextProtocol: AutoProtocol) {
     setAutoProtocol(nextProtocol);
+    invalidateStructuredAnalysis();
     setError("");
     const video = videoRef.current;
     if (!videoLoaded || !video?.src) return;
-    await extractAutoFrames(video, PROTOCOL_PRESETS[nextProtocol]);
+    await extractAutoFrames(video, nextProtocol === 'company' ? companyCapture : PROTOCOL_PRESETS[nextProtocol]);
   }
 
   function clampFrameTime(time: number, video: HTMLVideoElement) {
@@ -786,6 +710,7 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
           frames: images,
           assessment_source: "video_full_assessment",
           protocol_hint: activeProtocol.hint,
+          ...(autoProtocol === 'company' ? { company_protocol_version: companyProtocol?.version ?? 0 } : {}),
           expected_movements: activeProtocol.vistas,
           frame_findings: frames.map((frame) => ({
             frameId: frame.id,
@@ -881,12 +806,15 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
       : fr));
   }
   function removeFrame(id: string) {
+    if (frames.some(frame => frame.id === id && isCompanyView(frame.vista))) return;
     invalidateStructuredAnalysis();
     setFrames(prev => prev.filter(fr => fr.id !== id));
   }
 
   // ── Salvar avaliação (upload frames + grava no banco) ────────────────────
   async function save() {
+    if (saveInFlight.current) return;
+    saveInFlight.current = true;
     setSaving(true); setError("");
     try {
       let resolvedAnalysis = aiAnalysis;
@@ -925,37 +853,71 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
         total_compensacoes: framesToSave.reduce((s, fr) => s + fr.findings.filter(x => x.descricao.trim()).length, 0),
       } as unknown as JsonObject;
       const fallbackReport = typeof resolvedAnalysis?.relatorio_para_aluno === "string" ? resolvedAnalysis.relatorio_para_aluno : "";
-      const { data: assessment, error: e1 } = await videoDb
-        .from("functional_assessments")
-        .insert({
-          student_id: studentId, company_id: companyId,
-          queixa_principal: assessmentContext?.queixa_principal || null,
-          historico_lesoes: assessmentContext?.historico_lesoes || null,
-          modalidade: assessmentContext?.modalidade || null,
-          nivel: assessmentContext?.nivel || null,
-          report_text: resolvedReportText || fallbackReport,
-          assessment_json: assessmentJson,
-          status: "completed",
-          source: "video",
-        }).select("id").single();
-      if (e1) throw e1;
-      if (!assessment) throw new Error("A avaliação foi salva sem retornar ID.");
+      const signature = JSON.stringify([studentId, companyId, assessmentContext, assessmentJson, resolvedReportText]);
+      let pending = pendingAssessment.current;
+      if (!pending || pending.signature !== signature || pending.blobs.length !== framesToSave.length
+        || pending.blobs.some((blob, index) => blob !== framesToSave[index].blob)) {
+        pending = { id: crypto.randomUUID(), created: false, completed: false, signature,
+          blobs: framesToSave.map(frame => frame.blob), frameIds: framesToSave.map(() => crypto.randomUUID()), savedFrames: new Set() };
+        pendingAssessment.current = pending;
+      }
+      if (pending.completed) {
+        toast.success("Avaliação já salva.");
+        return;
+      }
+      if (!pending.created) {
+        const { data: created, error: createError } = await videoDb.from("functional_assessments")
+          .insert({
+            id: pending.id, student_id: studentId, company_id: companyId,
+            queixa_principal: assessmentContext?.queixa_principal || null,
+            historico_lesoes: assessmentContext?.historico_lesoes || null,
+            modalidade: assessmentContext?.modalidade || null, nivel: assessmentContext?.nivel || null,
+            report_text: resolvedReportText || fallbackReport, assessment_json: assessmentJson,
+            status: "pending", source: "video",
+          }).select("id").single();
+        if (createError || created?.id !== pending.id) {
+          // An insert can commit before its response is lost. The client ID is
+          // retained before IO; confirm only this student's same-tenant row.
+          const confirmed = await videoDb.from("functional_assessments").select("id")
+            .eq("id", pending.id).eq("company_id", companyId).eq("student_id", studentId).maybeSingle();
+          if (confirmed.error || confirmed.data?.id !== pending.id) {
+            throw createError || confirmed.error || new Error("Não foi possível confirmar a avaliação pendente.");
+          }
+        }
+        pending.created = true;
+      }
+      const assessment = { id: pending.id };
 
       // 2. Upload dos frames para storage + grava assessment_frames
       for (let i = 0; i < framesToSave.length; i++) {
+        if (pending.savedFrames.has(i)) continue;
         const fr = framesToSave[i];
         const path = `${companyId}/${assessment.id}/frame_${i}.jpg`;
         const { error: uploadError } = await videoDb.storage.from("assessment-frames").upload(path, fr.blob, { upsert: true });
         if (uploadError) throw uploadError;
         const { error: frameError } = await videoDb.from("assessment_frames").insert({
-          assessment_id: assessment.id, company_id: companyId,
+          id: pending.frameIds[i], assessment_id: assessment.id, company_id: companyId,
           frame_index: i, vista: fr.vista, image_url: path,
           ai_findings: fr.aiAnalyzed ? fr.findings.map(toSerializableFinding) : null,
           trainer_findings: fr.findings.map(toSerializableFinding),
           edited: !fr.aiAnalyzed || true,
         });
-        if (frameError) throw frameError;
+        if (frameError) {
+          const confirmed = await videoDb.from("assessment_frames").select("id")
+            .eq("id", pending.frameIds[i]).eq("company_id", companyId)
+            .eq("assessment_id", assessment.id).eq("frame_index", i).maybeSingle();
+          if (confirmed.error || confirmed.data?.id !== pending.frameIds[i]) throw frameError;
+        }
+        pending.savedFrames.add(i);
       }
+      // Complete only after every frame has an acknowledged storage + row write.
+      // The scoped update is idempotent if its response is lost and Save is retried.
+      const { data: completed, error: completionError } = await videoDb.from("functional_assessments")
+        .update({ status: "completed" }).eq("id", assessment.id)
+        .eq("company_id", companyId).eq("student_id", studentId).select("id").single();
+      if (completionError) throw completionError;
+      if (!completed || completed.id !== assessment.id) throw new Error("Não foi possível confirmar a conclusão da avaliação.");
+      pending.completed = true;
       onComplete?.(assessment.id, {
         id: assessment.id,
         report_text: resolvedReportText || fallbackReport,
@@ -973,7 +935,7 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
         }
         const pdf = generateAssessmentPDF(
           { report_text: resolvedReportText || fallbackReport, assessment_json: assessmentJson },
-          { studentName: name, date: new Date().toLocaleDateString("pt-BR") },
+          await loadCompanyPDFMeta(companyId, { studentName: name, date: new Date().toLocaleDateString("pt-BR") }),
           imgs,
         );
         const blob = pdf.output("blob") as Blob;
@@ -990,7 +952,10 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
         setDeliverOpen(true);
       } catch { /* não bloqueia o save se o PDF/pasta falhar */ }
     } catch (e: unknown) { setError(errorMessage(e)); }
-    setSaving(false);
+    finally {
+      saveInFlight.current = false;
+      setSaving(false);
+    }
   }
 
   // Envia o PDF do laudo direto pro WhatsApp do aluno.
@@ -1010,18 +975,12 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
 
   // ── Render ────────────────────────────────────────────────────────────
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4 break-words">
       {/* Upload */}
       <Card>
         <CardHeader className="pb-2">
-          <CardTitle className="flex items-center gap-2 text-base">
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
             Avaliação por vídeo
-            <BnitoContextButton
-              label="avaliacao por video"
-              context="Analise tecnica por video/frames no Studio: postura, overhead squat, compensacoes e cues para prescricao."
-              question="O que devo observar nos frames antes de transformar essa avaliacao em treino?"
-              className="ml-auto"
-            />
           </CardTitle>
         </CardHeader>
         <CardContent>
@@ -1029,12 +988,14 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
             <Select value={autoProtocol} onValueChange={v => void handleProtocolChange(v as AutoProtocol)} disabled={extracting}>
               <SelectTrigger className="h-9 text-sm"><SelectValue /></SelectTrigger>
               <SelectContent>
-                {Object.entries(PROTOCOL_PRESETS).map(([key, preset]) => (
+                {companyProtocol && <SelectItem value="company">Protocolo da empresa · v{companyProtocol.version}</SelectItem>}
+                {(!companyProtocol?.version ? Object.entries(PROTOCOL_PRESETS) : []).map(([key, preset]) => (
                   <SelectItem key={key} value={key}>{preset.label}</SelectItem>
                 ))}
               </SelectContent>
             </Select>
-            <p className="text-xs text-slate-500">{activeProtocol.description}</p>
+            <p className="text-xs text-muted-foreground">{activeProtocol.description}</p>
+            {protocolError && <p role="alert" className="text-xs text-destructive">{protocolError}</p>}
           </div>
 
           <video ref={videoRef} muted playsInline controls
@@ -1058,25 +1019,25 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
 
           {!videoLoaded && (
             <div style={{ position: "relative" }}
-              className="border-2 border-dashed border-slate-300 hover:border-[#8B7355] rounded-xl bg-slate-50 transition cursor-pointer">
-              <div className="flex flex-col items-center gap-2 py-12 pointer-events-none">
-                <Video className="h-10 w-10 text-slate-400" />
-                <span className="font-semibold text-slate-600">Clique ou arraste o vídeo da avaliação</span>
-                <span className="text-xs text-slate-400">MP4 · {activeProtocol.label.toLowerCase()} vira cortes automáticos para a IA</span>
+              className="border-2 border-dashed border-border hover:border-primary rounded-xl bg-muted/50 transition cursor-pointer">
+              <div className="flex flex-col items-center gap-2 px-3 py-12 text-center pointer-events-none">
+                <Video className="h-10 w-10 text-muted-foreground" />
+                <span className="font-semibold text-muted-foreground">Clique ou arraste o vídeo da avaliação</span>
+                <span className="text-xs text-muted-foreground">MP4 · {activeProtocol.label.toLowerCase()} vira cortes automáticos para a IA</span>
               </div>
-              <input type="file" accept="video/*" onChange={handleVideo}
+              <input type="file" accept="video/*" onChange={handleVideo} disabled={protocolLoading}
                 style={{ position: "absolute", inset: 0, opacity: 0, cursor: "pointer", width: "100%", height: "100%" }} />
             </div>
           )}
 
           {videoLoaded && (
-            <div className="flex items-center justify-between mt-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 mt-3">
               <div style={{ position: "relative" }}>
-                <span className="text-xs text-slate-500 hover:text-[#8B7355] cursor-pointer">↩ Trocar vídeo</span>
+                <span className="text-xs text-muted-foreground hover:text-primary cursor-pointer">↩ Trocar vídeo</span>
                 <input type="file" accept="video/*" onChange={handleVideo}
                   style={{ position: "absolute", inset: 0, opacity: 0, cursor: "pointer" }} />
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button size="sm" variant="outline" onClick={reextractCurrentVideo} disabled={extracting}>
                   <RefreshCw className="h-3.5 w-3.5 mr-1" /> Refazer cortes
                 </Button>
@@ -1089,11 +1050,11 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
 
           {extracting && (
             <div className="mt-3">
-              <div className="flex items-center gap-2 text-sm text-slate-600 mb-1">
+              <div className="flex items-center gap-2 text-sm text-muted-foreground mb-1">
                 <Loader2 className="h-4 w-4 animate-spin" /> Extraindo cortes… {progress}/{activeProtocol.vistas.length}
               </div>
-              <div className="w-full bg-slate-200 rounded-full h-1.5">
-                <div className="bg-[#8B7355] h-1.5 rounded-full transition-all" style={{ width: `${progress/activeProtocol.vistas.length*100}%` }} />
+              <div className="w-full bg-muted rounded-full h-1.5">
+                <div className="bg-primary h-1.5 rounded-full transition-all" style={{ width: `${progress/activeProtocol.vistas.length*100}%` }} />
               </div>
             </div>
           )}
@@ -1104,8 +1065,8 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
 
       {/* Botão analisar */}
       {frames.length > 0 && !extracting && (
-        <div className="flex gap-2">
-          <Button onClick={analyzeAI} disabled={analyzing} className="flex-1 bg-[#1B2B4A] hover:bg-[#1B2B4A]/90">
+        <div className="flex flex-wrap gap-2">
+          <Button onClick={analyzeAI} disabled={analyzing} className="flex-1 bg-primary hover:bg-primary/90">
             {analyzing ? <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Analisando cortes…</>
               : <><Sparkles className="mr-2 h-4 w-4" /> Analisar {frames.length} cortes</>}
           </Button>
@@ -1115,19 +1076,19 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
       {/* Grid de frames editáveis */}
       {frames.length > 0 && (
         <div className="space-y-3">
-          <p className="text-xs text-slate-500">
+          <p className="text-xs text-muted-foreground">
             Revise os cortes antes da IA. Use Ver, 1s, Usar vídeo ou Trocar ↓ quando dois cortes vizinhos vierem invertidos.
           </p>
           {frames.map((fr, index) => (
             <Card key={fr.id}>
               <CardContent className="pt-4">
-                <div className="flex gap-4">
+                <div className="flex flex-col gap-4 sm:flex-row">
                   {/* Foto */}
                   <div className="relative flex-shrink-0" style={{ width: 132 }}>
                     <button
                       type="button"
                       onClick={() => setPreviewFrame(fr)}
-                      className="group relative block w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-100"
+                      className="group relative block w-full overflow-hidden rounded-lg border border-border bg-muted"
                       style={{ aspectRatio: "9/16" }}
                       aria-label={`Ampliar ${fr.vista}`}
                     >
@@ -1137,6 +1098,7 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
                       </span>
                     </button>
                     <button type="button" onClick={() => removeFrame(fr.id)}
+                      disabled={isCompanyView(fr.vista)} aria-label={`Excluir ${companyViewLabel(fr.vista)}`}
                       className="absolute top-1 right-1 bg-slate-900/70 rounded-full h-5 w-5 text-white text-xs flex items-center justify-center">
                       <X className="h-3 w-3" />
                     </button>
@@ -1144,9 +1106,10 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
                   </div>
 
                   {/* Edição */}
-                  <div className="flex-1 space-y-2">
-                    <div className="flex items-center gap-2">
-                      <Select value={fr.vista} onValueChange={v => updateFrame(fr.id, { vista: v })}>
+                  <div className="min-w-0 flex-1 space-y-2">
+                    {isCompanyView(fr.vista) && <div className="text-sm"><p className="font-medium">{companyViewLabel(fr.vista)}</p><p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">{companyCapture.instructions[companyCapture.vistas.indexOf(fr.vista)]}</p></div>}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Select value={fr.vista} onValueChange={v => updateFrame(fr.id, { vista: v })} disabled={isCompanyView(fr.vista)}>
                         <SelectTrigger className="h-8 text-sm w-auto"><SelectValue /></SelectTrigger>
                         <SelectContent>{VISTAS.map(v => <SelectItem key={v} value={v}>{v}</SelectItem>)}</SelectContent>
                       </Select>
@@ -1154,45 +1117,45 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => setPreviewFrame(fr)}>
+                      <Button size="sm" variant="outline" className="h-auto min-h-8 px-2 text-xs" onClick={() => setPreviewFrame(fr)}>
                         <Eye className="mr-1 h-3 w-3" /> Ver
                       </Button>
-                      <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => recaptureFrame(fr.id, fr.time - FRAME_NUDGE_SECONDS)}>
+                      <Button size="sm" variant="outline" className="h-auto min-h-8 px-2 text-xs" onClick={() => recaptureFrame(fr.id, fr.time - FRAME_NUDGE_SECONDS)}>
                         <SkipBack className="mr-1 h-3 w-3" /> 1s
                       </Button>
-                      <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => recaptureFrameFromCurrentVideo(fr.id)}>
+                      <Button size="sm" variant="outline" className="h-auto min-h-8 px-2 text-xs" onClick={() => recaptureFrameFromCurrentVideo(fr.id)}>
                         <Camera className="mr-1 h-3 w-3" /> Usar vídeo
                       </Button>
-                      <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => recaptureFrame(fr.id, fr.time + FRAME_NUDGE_SECONDS)}>
+                      <Button size="sm" variant="outline" className="h-auto min-h-8 px-2 text-xs" onClick={() => recaptureFrame(fr.id, fr.time + FRAME_NUDGE_SECONDS)}>
                         1s <SkipForward className="ml-1 h-3 w-3" />
                       </Button>
                       {index < frames.length - 1 && (
-                        <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => swapFrameCaptureWithNext(fr.id)}>
+                        <Button size="sm" variant="outline" className="h-auto min-h-8 px-2 text-xs" onClick={() => swapFrameCaptureWithNext(fr.id)}>
                           <RefreshCw className="mr-1 h-3 w-3" /> Trocar ↓
                         </Button>
                       )}
-                      <span className="text-xs text-slate-400">{fr.time.toFixed(1)}s</span>
+                      <span className="text-xs text-muted-foreground">{fr.time.toFixed(1)}s</span>
                     </div>
 
                     {fr.findings.length === 0 && (
-                      <p className="text-xs text-slate-400 italic">Nenhuma compensação. Clique abaixo para adicionar.</p>
+                      <p className="text-xs text-muted-foreground italic">Nenhuma compensação. Clique abaixo para adicionar.</p>
                     )}
 
                     {fr.findings.map((finding, idx) => (
-                      <div key={idx} className="flex items-center gap-1.5">
+                      <div key={idx} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-1.5 [&>div]:col-span-2 sm:flex">
                         <Select value={finding.gravidade} onValueChange={v => updateFinding(fr.id, idx, "gravidade", v)}>
                           <SelectTrigger className="h-8 text-xs w-24"><SelectValue /></SelectTrigger>
                           <SelectContent>{GRAVIDADES.map(g => <SelectItem key={g} value={g}>{g}</SelectItem>)}</SelectContent>
                         </Select>
                         <Input value={finding.descricao} onChange={e => updateFinding(fr.id, idx, "descricao", e.target.value)}
-                          className="h-8 text-sm flex-1" placeholder="Descrição da compensação" />
-                        <button onClick={() => removeFinding(fr.id, idx)} className="text-slate-400 hover:text-red-500">
+                          className="h-8 min-w-0 text-sm flex-1" placeholder="Descrição da compensação" />
+                        <button onClick={() => removeFinding(fr.id, idx)} className="text-muted-foreground hover:text-red-500">
                           <X className="h-4 w-4" />
                         </button>
                       </div>
                     ))}
 
-                    <Button size="sm" variant="ghost" className="h-7 text-xs text-[#8B7355]" onClick={() => addFinding(fr.id)}>
+                    <Button size="sm" variant="ghost" className="h-auto min-h-8 text-xs text-primary" onClick={() => addFinding(fr.id)}>
                       <Plus className="h-3 w-3 mr-1" /> Adicionar compensação
                     </Button>
                   </div>
@@ -1203,7 +1166,7 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
 
           {error && <p className="text-sm text-red-500">{error}</p>}
 
-          <Button onClick={save} disabled={saving || analyzing} className="w-full bg-[#8B7355] hover:bg-[#8B7355]/90">
+          <Button onClick={save} disabled={saving || analyzing} className="w-full bg-primary hover:bg-primary/90">
             {saving ? <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Salvando avaliação…</>
               : <><Save className="mr-2 h-4 w-4" /> Salvar avaliação funcional</>}
           </Button>
@@ -1215,7 +1178,7 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4"
           onClick={() => setPreviewFrame(null)}
         >
-          <div className="relative flex max-h-[94vh] w-full max-w-5xl flex-col gap-3" onClick={(event) => event.stopPropagation()}>
+          <div className="relative flex max-h-[94vh] w-full min-w-0 max-w-5xl flex-col gap-3 overflow-y-auto" onClick={(event) => event.stopPropagation()}>
             <button
               type="button"
               onClick={() => setPreviewFrame(null)}
@@ -1224,7 +1187,7 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
             >
               <X className="h-4 w-4" />
             </button>
-            <div className="rounded-2xl bg-white p-3 shadow-2xl">
+            <div className="rounded-2xl bg-card text-card-foreground p-3 shadow-2xl">
               <div className="mb-3 flex flex-wrap items-center gap-2 pr-10">
                 <Button size="sm" variant="outline" onClick={applyGridAnnotation}>
                   Grade
@@ -1233,7 +1196,7 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
                   size="sm"
                   variant={annotationTool === "line" ? "default" : "outline"}
                   onClick={() => setAnnotationTool("line")}
-                  className={annotationTool === "line" ? "bg-[#1B2B4A] text-white hover:bg-[#1B2B4A]/90" : ""}
+                  className={annotationTool === "line" ? "bg-primary text-primary-foreground hover:bg-primary/90" : ""}
                 >
                   Linha reta
                 </Button>
@@ -1241,17 +1204,17 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
                   size="sm"
                   variant={annotationTool === "circle" ? "default" : "outline"}
                   onClick={() => setAnnotationTool("circle")}
-                  className={annotationTool === "circle" ? "bg-[#1B2B4A] text-white hover:bg-[#1B2B4A]/90" : ""}
+                  className={annotationTool === "circle" ? "bg-primary text-primary-foreground hover:bg-primary/90" : ""}
                 >
                   Círculo
                 </Button>
                 <Button size="sm" variant="outline" onClick={undoAnnotation}>
                   Desfazer
                 </Button>
-                <Button size="sm" onClick={saveAnnotatedFrame} className="bg-[#8B7355] hover:bg-[#8B7355]/90">
+                <Button size="sm" onClick={saveAnnotatedFrame} className="bg-primary hover:bg-primary/90">
                   Salvar marcações
                 </Button>
-                <span className="text-xs text-slate-500">
+                <span className="text-xs text-muted-foreground">
                   Arraste sobre a imagem para desenhar. A imagem salva entra no laudo.
                 </span>
               </div>
@@ -1267,7 +1230,7 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
                 />
               </div>
             </div>
-            <div className="self-center rounded-full bg-white px-4 py-2 text-sm font-medium text-slate-700 shadow">
+            <div className="self-center rounded-full bg-card px-4 py-2 text-sm font-medium text-foreground shadow">
               {previewFrame.vista} · {previewFrame.time.toFixed(1)}s
             </div>
           </div>
@@ -1277,15 +1240,15 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
       {/* Popup pós-avaliação: laudo salvo na pasta + enviar para o aluno no WhatsApp */}
       {deliverOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4" onClick={() => setDeliverOpen(false)}>
-          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+          <div className="w-full min-w-0 max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-2xl bg-card text-card-foreground p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-start justify-between">
               <div className="pr-4">
-                <h3 className="text-lg font-bold text-slate-800">Avaliação concluída</h3>
-                <p className="mt-1 text-sm text-slate-500">
+                <h3 className="text-lg font-bold text-foreground">Avaliação concluída</h3>
+                <p className="mt-1 text-sm text-muted-foreground">
                   O laudo (PDF) já foi salvo na pasta do aluno. Gostaria de enviar para {deliverName.split(" ")[0]} no WhatsApp?
                 </p>
               </div>
-              <button onClick={() => setDeliverOpen(false)} className="text-slate-400 hover:text-slate-600" aria-label="Fechar">
+              <button onClick={() => setDeliverOpen(false)} className="text-muted-foreground hover:text-muted-foreground" aria-label="Fechar">
                 <X className="h-5 w-5" />
               </button>
             </div>
@@ -1294,7 +1257,7 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
                 {sendingPdf ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : null}
                 {sentPdf ? "Enviado ✓" : "Enviar para o aluno no WhatsApp"}
               </Button>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap gap-2">
                 <Button variant="outline" className="flex-1" onClick={() => { if (deliverBlob) window.open(URL.createObjectURL(deliverBlob), "_blank"); }}>
                   Ver PDF
                 </Button>

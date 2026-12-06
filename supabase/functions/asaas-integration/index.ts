@@ -1,20 +1,31 @@
+import { uniquePrimaryCardCharge } from "../_shared/asaas-installment-webhook.ts";
+import { asaasPaymentStatus } from "../_shared/asaas-payment-status.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { businessDateYmd } from "../_shared/business-date.ts";
 import { effectiveBillingCountryCode, supportsAsaasBilling } from "../_shared/fiscal-registration.ts";
-import { assertInstallmentCountAllowed, maxInstallmentsForPlanDuration } from "../_shared/payment-installments.ts";
+import { assertInstallmentCountAllowed } from "../_shared/payment-installments.ts";
+import { getCompanyProductSettings, type SettingsReadClient } from "../_shared/company-product-settings.ts";
+import { requireCompanyFeature } from "../_shared/company-feature-entitlements.ts";
+import { HttpError as FeatureHttpError } from "../_shared/tenant-auth.ts";
 import {
   asaasApiUrl,
   type AsaasApiConfig,
   resolveAsaasApiConfig,
 } from "../_shared/asaas-environment.ts";
 import {
-  addBusinessDays,
-  buildAssessmentOnboardingMessage,
   claimFunnelEvent,
   completeFunnelEvent,
-  isoDate,
   sendFunnelWhatsAppMessage,
 } from "../_shared/sales-funnel.ts";
+import {
+  ASAAS_FINANCIAL_PROJECTION_GROUP_LIMIT,
+  ASAAS_FINANCIAL_PROJECTION_GROUP_PAGE_CAP,
+  ASAAS_FINANCIAL_PROJECTION_LOCAL_LIMIT,
+  buildFinancialProjection,
+  normalizeAsaasFinancialPayment,
+  type AsaasFinancialPayment,
+  type LocalFinancialPayment,
+} from "../_shared/asaas-financial-projection.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -26,6 +37,8 @@ const ASAAS_API_KEY = Deno.env.get("ASAAS_API_KEY") || "";
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const SUPABASE_ANON_KEY = Deno.env.get("SUPABASE_ANON_KEY")!;
+const FINANCIAL_PROJECTION_REQUEST_TIMEOUT_MS = 7000;
+const FINANCIAL_PROJECTION_DEADLINE_MS = 25000;
 
 const supabaseAdmin = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -180,7 +193,7 @@ async function requireCheckoutToken(body: any, action: string) {
 
   const { data: link, error: linkError } = await supabaseAdmin
     .from("public_payment_links")
-    .select("id, student_id, company_id, expires_at, revoked_at")
+    .select("id, student_id, company_id, expires_at, revoked_at, renewal_of_enrollment_id")
     .eq("token", token)
     .maybeSingle();
   if (linkError) throw new HttpError(500, `Falha ao validar link de pagamento: ${linkError.message}`);
@@ -215,7 +228,7 @@ async function requireCheckoutToken(body: any, action: string) {
     .update({ last_used_at: new Date().toISOString() })
     .eq("id", link.id);
   if (touchError) console.error("asaas-integration: failed to touch checkout link", touchError);
-  return { studentId: link.student_id, companyId: link.company_id };
+  return link;
 }
 
 async function createCustomer(body: any) {
@@ -287,7 +300,7 @@ async function updateCustomer(body: any) {
   if (province) payload.province = province;
 
   const customer = await asaasFetch(`/customers/${student.asaas_customer_id}`, {
-    method: "POST",
+    method: "PUT",
     body: JSON.stringify(payload),
   });
 
@@ -331,6 +344,53 @@ type ExistingCheckoutPayment = {
   asaas_payment_id?: string | null;
   status?: string | null;
 };
+
+async function assertCheckoutCanStartPayment(
+  token: string,
+  studentId: string,
+  companyId: string,
+  planId: string,
+  renewalOfEnrollmentId: string | null,
+) {
+  if (renewalOfEnrollmentId) {
+    const { data: enrollment, error } = await supabaseAdmin.from("enrollments")
+      .select("id").eq("id", renewalOfEnrollmentId)
+      .eq("student_id", studentId).eq("company_id", companyId)
+      .in("status", ["active", "awaiting_training", "awaiting_renewal"]).maybeSingle();
+    if (error) throw new HttpError(500, "Falha ao verificar a matrícula de origem.");
+    if (!enrollment) throw new HttpError(409, "Esta matrícula já foi substituída. Solicite um novo link.");
+
+    const { data: outstanding, error: outstandingError } = await supabaseAdmin.from("payments")
+      .select("id").eq("student_id", studentId).eq("company_id", companyId).eq("plan_id", planId)
+      .like("checkout_request_key", "checkout:%:plan:%")
+      .in("status", ["CREATING", "PENDING", "AWAITING_RISK_ANALYSIS", "AUTHORIZED"])
+      .limit(1).maybeSingle();
+    if (outstandingError) throw new HttpError(500, "Falha ao verificar cobranças anteriores.");
+    if (outstanding) throw new HttpError(409, "Existe uma cobrança pendente para este plano. Concilie a tentativa anterior antes de renovar.");
+    return;
+  }
+
+  // An original checkout can still replay its payment. Starting it with a different
+  // method after that plan was paid must use a separate renewal link.
+  const { data: paid, error } = await supabaseAdmin.from("payments")
+    .select("id").eq("student_id", studentId).eq("company_id", companyId).eq("plan_id", planId)
+    .like("checkout_request_key", `checkout:${token}:plan:${planId}:%`)
+    .or("lifecycle_applied_at.not.is.null,status.in.(RECEIVED,CONFIRMED,RECEIVED_IN_CASH)")
+    .limit(1).maybeSingle();
+  if (error) throw new HttpError(500, "Falha ao verificar o pagamento anterior.");
+  if (paid) throw new HttpError(409, "Este plano já foi pago neste link. Use o link de renovação para uma nova compra.");
+}
+
+function assertRenewalPaymentChoice(
+  payment: { plan_id: string | null; billing_type: string | null; installment_count: number | null },
+  planId: string,
+  billingType: string,
+  installments: number,
+) {
+  if (payment.plan_id !== planId || payment.billing_type !== billingType || payment.installment_count !== installments) {
+    throw new HttpError(409, "Este link já tem uma cobrança de renovação. Retome usando o plano e a forma de pagamento originais.");
+  }
+}
 
 function assertExistingPaymentScope(
   existingPayment: ExistingCheckoutPayment,
@@ -408,46 +468,56 @@ async function createPayment(body: any) {
   const value = plan.price;
   const paymentDueDate = dueDate || businessDateYmd();
   const checkoutRequestKey = body.checkoutToken
-    ? `checkout:${body.checkoutToken}:plan:${plan.id}:${billingType}`
+    ? (body.renewalOfEnrollmentId
+      ? `checkout:${body.checkoutToken}:renewal`
+      : `checkout:${body.checkoutToken}:plan:${plan.id}:${billingType}`)
     : null;
 
   // A retry in the same checkout/day must not create another Pix charge.
   if (checkoutRequestKey) {
     const { data: existingPayment, error: existingError } = await supabaseAdmin
       .from("payments")
-      .select("id, student_id, company_id, plan_id, asaas_payment_id, status, invoice_url")
+      .select("id, student_id, company_id, plan_id, asaas_payment_id, status, invoice_url, billing_type, installment_count")
       .eq("checkout_request_key", checkoutRequestKey)
       .order("created_at", { ascending: false })
       .limit(1)
       .maybeSingle();
     if (existingError) throw new HttpError(500, `Falha ao verificar cobrança pendente: ${existingError.message}`);
+    if (existingPayment && body.renewalOfEnrollmentId) {
+      assertRenewalPaymentChoice(existingPayment, plan.id, billingType, 1);
+    }
     if (existingPayment?.asaas_payment_id) {
       assertExistingPaymentScope(existingPayment, studentId, student.company_id);
       const providerPayment = await asaasFetch(`/payments/${existingPayment.asaas_payment_id}`);
-      const { error: updateError } = await supabaseAdmin
+      const { data: savedPayment, error: updateError } = await supabaseAdmin
         .from("payments")
         .update({
-          status: providerPayment.status || existingPayment.status,
+          status: asaasPaymentStatus(providerPayment) || existingPayment.status,
           invoice_url: providerPayment.invoiceUrl || existingPayment.invoice_url,
           asaas_invoice_url: providerPayment.invoiceUrl || existingPayment.invoice_url,
         })
         .eq("asaas_payment_id", existingPayment.asaas_payment_id)
-        .eq("company_id", student.company_id);
+        .eq("company_id", student.company_id)
+        .select("status")
+        .single();
       if (updateError) throw new HttpError(500, "Cobrança confirmada no provedor, mas pendente de conciliação local.");
-      if (["PENDING", "RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(providerPayment.status)) {
+      if (savedPayment.status === "PENDING" || PAID_PAYMENT_STATUSES.has(savedPayment.status)) {
         await applyExistingPaymentLifecycle(
           existingPayment,
-          providerPayment,
+          { ...providerPayment, status: savedPayment.status },
           studentId,
           student.company_id,
           plan.id,
         );
         return {
           paymentId: existingPayment.asaas_payment_id,
-          status: providerPayment.status,
+          status: savedPayment.status,
           invoiceUrl: providerPayment.invoiceUrl || existingPayment.invoice_url,
           reused: true,
         };
+      }
+      if (body.renewalOfEnrollmentId) {
+        throw new HttpError(409, "A cobrança de renovação precisa ser revisada pela equipe antes de uma nova tentativa.");
       }
       const { error: releaseError } = await supabaseAdmin
         .from("payments")
@@ -462,29 +532,33 @@ async function createPayment(body: any) {
       );
       const reconciled = Array.isArray(reconciliation?.data) ? reconciliation.data[0] : null;
       if (reconciled?.id) {
-        const { error: updateError } = await supabaseAdmin.from("payments").update({
+        const { data: savedPayment, error: updateError } = await supabaseAdmin.from("payments").update({
           asaas_payment_id: reconciled.id,
-          status: reconciled.status || existingPayment.status,
+          status: asaasPaymentStatus(reconciled) || existingPayment.status,
           invoice_url: reconciled.invoiceUrl || null,
           asaas_invoice_url: reconciled.invoiceUrl || null,
-        }).eq("id", existingPayment.id).eq("company_id", student.company_id);
+        }).eq("id", existingPayment.id).eq("company_id", student.company_id).select("status").single();
         if (updateError) throw new HttpError(500, "Cobrança confirmada no provedor, mas pendente de conciliação local.");
         await applyExistingPaymentLifecycle(
           existingPayment,
-          reconciled,
+          { ...reconciled, status: savedPayment.status },
           studentId,
           student.company_id,
           plan.id,
         );
         return {
           paymentId: reconciled.id,
-          status: reconciled.status,
+          status: savedPayment.status,
           invoiceUrl: reconciled.invoiceUrl || null,
           reconciled: true,
         };
       }
       throw new HttpError(409, "A cobrança Pix anterior ainda está sendo conciliada.");
     }
+  }
+
+  if (body.checkoutToken) {
+    await assertCheckoutCanStartPayment(body.checkoutToken, studentId, student.company_id, plan.id, body.renewalOfEnrollmentId);
   }
 
   // Auto-create Asaas customer if missing
@@ -517,6 +591,7 @@ async function createPayment(body: any) {
     installment_count: 1,
     notes: checkoutRequestKey,
     checkout_request_key: checkoutRequestKey,
+    renewal_of_enrollment_id: body.renewalOfEnrollmentId ?? null,
     plan_id: plan.id,
     plan_name_snapshot: plan.name,
     plan_duration_weeks_snapshot: plan.duration_weeks,
@@ -548,23 +623,23 @@ async function createPayment(body: any) {
     throw error;
   }
 
-  const { error: updateError } = await supabaseAdmin.from("payments").update({
+  const { data: savedPayment, error: updateError } = await supabaseAdmin.from("payments").update({
     asaas_payment_id: payment.id,
-    status: payment.status || "PENDING",
+    status: asaasPaymentStatus(payment) || "PENDING",
     due_date: payment.dueDate || paymentDueDate,
     asaas_invoice_url: payment.invoiceUrl || null,
     invoice_url: payment.invoiceUrl || null,
-  }).eq("id", localOrder.id);
+  }).eq("id", localOrder.id).select("status").single();
   if (updateError) throw new HttpError(500, "Cobrança Pix criada, mas pendente de conciliação local.");
 
   // Ativar aluno automaticamente se pagamento já confirmado
-  if (["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(payment.status)) {
-    await applyPaymentStatusEffects(studentId, payment.status, payment.id, plan.id);
+  if (PAID_PAYMENT_STATUSES.has(savedPayment.status)) {
+    await applyPaymentStatusEffects(studentId, savedPayment.status, payment.id, plan.id);
   }
 
   return {
     paymentId: payment.id,
-    status: payment.status,
+    status: savedPayment.status,
     invoiceUrl: payment.invoiceUrl,
   };
 }
@@ -625,71 +700,84 @@ async function createCardPayment(body: any) {
   const allowedInstallmentCount = assertInstallmentCountAllowed(
     installmentCount,
     Number(plan.duration_weeks || 0),
+    (await getCompanyProductSettings(supabaseAdmin as unknown as SettingsReadClient, student.company_id)).business,
   );
   const checkoutRequestKey = body.checkoutToken
-    ? `checkout:${body.checkoutToken}:plan:${plan.id}:CREDIT_CARD:${allowedInstallmentCount}`
+    ? (body.renewalOfEnrollmentId
+      ? `checkout:${body.checkoutToken}:renewal`
+      : `checkout:${body.checkoutToken}:plan:${plan.id}:CREDIT_CARD:${allowedInstallmentCount}`)
     : null;
 
   if (checkoutRequestKey) {
     const { data: existingPayment, error: existingError } = await supabaseAdmin
       .from("payments")
-      .select("id, student_id, company_id, plan_id, asaas_payment_id, status, invoice_url")
+      .select("id, student_id, company_id, plan_id, asaas_payment_id, status, invoice_url, billing_type, installment_count")
       .eq("checkout_request_key", checkoutRequestKey)
       .maybeSingle();
     if (existingError) throw new HttpError(500, "Falha ao verificar tentativa de pagamento.");
+    if (existingPayment && body.renewalOfEnrollmentId) {
+      assertRenewalPaymentChoice(existingPayment, plan.id, "CREDIT_CARD", allowedInstallmentCount);
+    }
     if (existingPayment?.asaas_payment_id) {
       assertExistingPaymentScope(existingPayment, studentId, student.company_id);
       const providerPayment = await asaasFetch(`/payments/${existingPayment.asaas_payment_id}`);
-      const { error: updateError } = await supabaseAdmin.from("payments").update({
-        status: providerPayment.status || existingPayment.status,
+      const { data: savedPayment, error: updateError } = await supabaseAdmin.from("payments").update({
+        status: asaasPaymentStatus(providerPayment) || existingPayment.status,
         invoice_url: providerPayment.invoiceUrl || existingPayment.invoice_url,
         asaas_invoice_url: providerPayment.invoiceUrl || existingPayment.invoice_url,
-      }).eq("id", existingPayment.id).eq("company_id", student.company_id);
+      }).eq("id", existingPayment.id).eq("company_id", student.company_id).select("status").single();
       if (updateError) throw new HttpError(500, "Pagamento confirmado no provedor, mas pendente de conciliação local.");
       await applyExistingPaymentLifecycle(
         existingPayment,
-        providerPayment,
+        { ...providerPayment, status: savedPayment.status },
         studentId,
         student.company_id,
         plan.id,
       );
       return {
         paymentId: existingPayment.asaas_payment_id,
-        status: providerPayment.status || existingPayment.status,
+        status: savedPayment.status,
         invoiceUrl: providerPayment.invoiceUrl || existingPayment.invoice_url,
         reused: true,
       };
     }
     if (existingPayment) {
       assertExistingPaymentScope(existingPayment, studentId, student.company_id);
+      const externalReference = `sett-payment:${existingPayment.id}`;
       const reconciliation = await asaasFetch(
-        `/payments?externalReference=${encodeURIComponent(`sett-payment:${existingPayment.id}`)}&limit=1&offset=0`,
+        `/payments?externalReference=${encodeURIComponent(externalReference)}&limit=100&offset=0`,
       );
-      const reconciled = Array.isArray(reconciliation?.data) ? reconciliation.data[0] : null;
+      const reconciled = Array.isArray(reconciliation?.data)
+        ? uniquePrimaryCardCharge<any>(reconciliation.data, externalReference, student.asaas_customer_id, allowedInstallmentCount)
+        : null;
       if (reconciled?.id) {
-        const { error: updateError } = await supabaseAdmin.from("payments").update({
+        const { data: savedPayment, error: updateError } = await supabaseAdmin.from("payments").update({
           asaas_payment_id: reconciled.id,
-          status: reconciled.status || existingPayment.status,
+          status: asaasPaymentStatus(reconciled) || existingPayment.status,
           invoice_url: reconciled.invoiceUrl || null,
           asaas_invoice_url: reconciled.invoiceUrl || null,
-        }).eq("id", existingPayment.id).eq("company_id", student.company_id);
+        }).eq("id", existingPayment.id).eq("company_id", student.company_id).select("status").single();
         if (updateError) throw new HttpError(500, "Pagamento confirmado no provedor, mas pendente de conciliação local.");
         await applyExistingPaymentLifecycle(
           existingPayment,
-          reconciled,
+          { ...reconciled, status: savedPayment.status },
           studentId,
           student.company_id,
           plan.id,
         );
         return {
           paymentId: reconciled.id,
-          status: reconciled.status,
+          status: savedPayment.status,
           invoiceUrl: reconciled.invoiceUrl || null,
           reconciled: true,
         };
       }
       throw new HttpError(409, "Este pagamento ainda está sendo conciliado. Aguarde antes de tentar novamente.");
     }
+  }
+
+  if (body.checkoutToken) {
+    await assertCheckoutCanStartPayment(body.checkoutToken, studentId, student.company_id, plan.id, body.renewalOfEnrollmentId);
   }
 
   // Auto-create Asaas customer if missing
@@ -721,6 +809,7 @@ async function createCardPayment(body: any) {
       due_date: dueDate || businessDateYmd(),
       installment_count: allowedInstallmentCount,
       checkout_request_key: checkoutRequestKey,
+      renewal_of_enrollment_id: body.renewalOfEnrollmentId ?? null,
       plan_id: plan.id,
       plan_name_snapshot: plan.name,
       plan_duration_weeks_snapshot: plan.duration_weeks,
@@ -782,23 +871,23 @@ async function createCardPayment(body: any) {
     throw error;
   }
 
-  const { error: updateError } = await supabaseAdmin.from("payments").update({
+  const { data: savedPayment, error: updateError } = await supabaseAdmin.from("payments").update({
     asaas_payment_id: payment.id,
-    status: payment.status || "PENDING",
+    status: asaasPaymentStatus(payment) || "PENDING",
     due_date: payment.dueDate || dueDate || businessDateYmd(),
     asaas_invoice_url: payment.invoiceUrl || null,
     invoice_url: payment.invoiceUrl || null,
-  }).eq("id", localOrder.id);
+  }).eq("id", localOrder.id).select("status").single();
   if (updateError) throw new HttpError(500, "Pagamento criado, mas pendente de conciliação local.");
 
   // Ativar aluno automaticamente se pagamento já confirmado
-  if (["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(payment.status)) {
-    await applyPaymentStatusEffects(studentId, payment.status, payment.id, plan.id);
+  if (PAID_PAYMENT_STATUSES.has(savedPayment.status)) {
+    await applyPaymentStatusEffects(studentId, savedPayment.status, payment.id, plan.id);
   }
 
   return {
     paymentId: payment.id,
-    status: payment.status,
+    status: savedPayment.status,
     invoiceUrl: payment.invoiceUrl,
   };
 }
@@ -913,7 +1002,6 @@ async function applyPaymentStatusEffects(
     const lifecycleEventKey = asaasPaymentId ? `payment_lifecycle:${asaasPaymentId}` : null;
     try {
     if (!asaasPaymentId) throw new Error("Pagamento confirmado sem identificador do provedor.");
-    const dueDate = addBusinessDays(new Date(), 5);
     const { data: lifecycleRows, error: lifecycleError } = await supabaseAdmin.rpc(
       "apply_paid_payment_lifecycle",
       {
@@ -922,7 +1010,7 @@ async function applyPaymentStatusEffects(
         _plan_id: planId,
         _asaas_payment_id: asaasPaymentId,
         _business_date: businessDateYmd(),
-        _assessment_due_date: isoDate(dueDate),
+        _assessment_due_date: null,
       },
     );
     if (lifecycleError) throw new Error(`Falha ao aplicar lifecycle do pagamento: ${lifecycleError.message}`);
@@ -969,7 +1057,6 @@ async function applyPaymentStatusEffects(
         .eq("student_id", studentId)
         .limit(1)
         .maybeSingle();
-      const formattedDueDate = new Intl.DateTimeFormat("pt-BR", { timeZone: "UTC" }).format(dueDate);
       const result = await sendFunnelWhatsAppMessage({
         admin: supabaseAdmin,
         studentId,
@@ -977,17 +1064,11 @@ async function applyPaymentStatusEffects(
         fullName: previousStudent.full_name,
         phone: previousStudent.whatsapp || previousStudent.phone,
         countryCode: previousStudent.country_code,
-        text: buildAssessmentOnboardingMessage({
-          fullName: previousStudent.full_name,
-          dueDate: formattedDueDate,
-          hasAnamnesis: !!anamnesis,
-        }),
         eventType: "assessment_instructions_sent",
         eventKey: `assessment_instructions:${asaasPaymentId}`,
         payload: {
           payment_id: asaasPaymentId,
           enrollment_id: enrollmentId,
-          assessment_due_at: isoDate(dueDate),
           has_anamnesis: !!anamnesis,
         },
       });
@@ -1016,46 +1097,13 @@ async function applyPaymentStatusEffects(
     }
   }
 
-  if (paymentStatus === "OVERDUE") {
-    const { error } = await supabaseAdmin
-      .from("enrollments")
-      .update({ payment_status: "overdue" })
-      .eq("student_id", studentId)
-      .eq("company_id", companyId)
-      .eq("status", "active");
-
-    if (error) {
-      console.error("Erro ao marcar matrícula como overdue:", error);
-    }
-
-    return;
-  }
-
-  if (
-    paymentStatus === "REFUNDED" ||
-    paymentStatus === "DELETED" ||
-    paymentStatus === "REFUND_REQUESTED"
-  ) {
-    const { error: studentError } = await supabaseAdmin
-      .from("students")
-      .update({ status: "pending" })
-      .eq("id", studentId)
-      .eq("company_id", companyId);
-
-    if (studentError) {
-      console.error("Erro ao desativar aluno:", studentError);
-    }
-
-    const { error: enrollmentError } = await supabaseAdmin
-      .from("enrollments")
-      .update({ payment_status: "refunded" })
-      .eq("student_id", studentId)
-      .eq("company_id", companyId)
-      .eq("status", "active");
-
-    if (enrollmentError) {
-      console.error("Erro ao atualizar matrícula para refunded:", enrollmentError);
-    }
+  if (asaasPaymentId && (paymentStatus === "OVERDUE" || paymentStatus === "REFUNDED")) {
+    const { error } = await supabaseAdmin.rpc("apply_asaas_payment_reversal", {
+      _asaas_payment_id: asaasPaymentId,
+      _company_id: companyId,
+      _expected_status: paymentStatus,
+    });
+    if (error) throw new Error(`Falha ao atualizar a matrícula da cobrança: ${error.message}`);
   }
 }
 
@@ -1066,7 +1114,9 @@ async function getPaymentStatus(body: any) {
   const payment = await asaasFetch(`/payments/${paymentId}`);
 
   // Update local payment status + installment count if available
-  const updateData: any = { status: payment.status };
+  const providerStatus = asaasPaymentStatus(payment);
+  if (!providerStatus) throw new HttpError(502, "Pagamento Asaas sem status.");
+  const updateData: any = { status: providerStatus };
   if (payment.installmentCount && payment.installmentCount > 1) {
     updateData.installment_count = payment.installmentCount;
   }
@@ -1074,19 +1124,23 @@ async function getPaymentStatus(body: any) {
     .from("payments")
     .update(updateData)
     .eq("asaas_payment_id", paymentId)
-    .select("student_id, company_id, plan_id, enrollment_id")
+    .select("student_id, company_id, plan_id, status")
     .single();
 
   if (paymentError) {
     console.error("Erro ao atualizar pagamento no fallback:", paymentError);
-  } else if (localPayment?.student_id) {
-    const confirmedStatus = ["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(payment.status);
+    throw new HttpError(500, "Não foi possível conferir o estado da cobrança no SETT.");
+  }
+
+  const status = localPayment.status;
+  if (localPayment.student_id) {
+    const confirmedStatus = PAID_PAYMENT_STATUSES.has(status);
     if (confirmedStatus && !localPayment.plan_id) {
       throw new HttpError(409, "Pagamento confirmado, mas o plano pago precisa de conciliação manual.");
     }
     await applyPaymentStatusEffects(
       localPayment.student_id,
-      payment.status,
+      status,
       paymentId,
       localPayment.plan_id || undefined,
       localPayment.company_id || undefined,
@@ -1094,10 +1148,316 @@ async function getPaymentStatus(body: any) {
   }
 
   return {
-    status: payment.status,
+    status,
     value: payment.value,
     billingType: payment.billingType,
     invoiceUrl: payment.invoiceUrl,
+  };
+}
+
+function safeProviderFailure(error: unknown) {
+  return {
+    status: error instanceof HttpError ? error.status : 500,
+    code: error instanceof HttpError ? "provider_request_failed" : "internal_request_failed",
+  };
+}
+
+async function fetchAsaasPaymentsByCustomer(customerId: string, deadlineAt: number): Promise<AsaasFinancialPayment[]> {
+  const payments: AsaasFinancialPayment[] = [];
+  let offset = 0;
+  let hasMore = true;
+
+  for (let page = 0; hasMore && page < ASAAS_FINANCIAL_PROJECTION_GROUP_PAGE_CAP; page++) {
+    const data = await financialProjectionAsaasGet(
+      `/payments?customer=${encodeURIComponent(customerId)}&limit=${ASAAS_FINANCIAL_PROJECTION_GROUP_LIMIT}&offset=${offset}`,
+      deadlineAt,
+    );
+    if (!Array.isArray(data?.data) || typeof data?.hasMore !== "boolean") {
+      throw new HttpError(409, "Snapshot financeiro indisponível: contrato de paginação Asaas inválido.");
+    }
+    const rows = data.data;
+    payments.push(...rows.map((row: Record<string, unknown>) => normalizeAsaasFinancialPayment(row)));
+    if (data?.hasMore === true && rows.length < ASAAS_FINANCIAL_PROJECTION_GROUP_LIMIT) {
+      throw new HttpError(409, "Snapshot financeiro indisponível: paginação Asaas inconsistente.");
+    }
+    hasMore = data?.hasMore === true;
+    offset += ASAAS_FINANCIAL_PROJECTION_GROUP_LIMIT;
+  }
+
+  if (hasMore) {
+    throw new HttpError(409, "Snapshot financeiro indisponível: paginação Asaas excedeu o limite seguro.");
+  }
+
+  return payments;
+}
+
+async function fetchAsaasInstallmentPayments(installmentId: string, deadlineAt: number): Promise<AsaasFinancialPayment[]> {
+  const payments: AsaasFinancialPayment[] = [];
+  let offset = 0;
+  let hasMore = true;
+
+  for (let page = 0; hasMore && page < ASAAS_FINANCIAL_PROJECTION_GROUP_PAGE_CAP; page++) {
+    const data = await financialProjectionAsaasGet(
+      `/installments/${encodeURIComponent(installmentId)}/payments?limit=${ASAAS_FINANCIAL_PROJECTION_GROUP_LIMIT}&offset=${offset}`,
+      deadlineAt,
+    );
+    if (!Array.isArray(data?.data) || typeof data?.hasMore !== "boolean") {
+      throw new HttpError(409, "Snapshot financeiro indisponível: contrato de paginação de grupo Asaas inválido.");
+    }
+    const rows = data.data;
+    payments.push(...rows.map((row: Record<string, unknown>) => normalizeAsaasFinancialPayment(row)));
+    if (data?.hasMore === true && rows.length < ASAAS_FINANCIAL_PROJECTION_GROUP_LIMIT) {
+      throw new HttpError(409, "Snapshot financeiro indisponível: paginação de grupo Asaas inconsistente.");
+    }
+    hasMore = data?.hasMore === true;
+    offset += ASAAS_FINANCIAL_PROJECTION_GROUP_LIMIT;
+  }
+
+  if (hasMore) {
+    throw new HttpError(409, "Snapshot financeiro indisponível: grupo parcelado excedeu o limite seguro.");
+  }
+
+  return payments;
+}
+
+async function financialProjectionAsaasGet(path: string, deadlineAt: number) {
+  if (Date.now() >= deadlineAt) {
+    throw new HttpError(503, "Snapshot financeiro indisponível: tempo limite atingido.");
+  }
+  if (!ASAAS_API_KEY) throw new HttpError(503, "Integração Asaas não configurada no servidor.");
+
+  const config = requireAsaasApiConfig();
+  const remainingMs = Math.max(1, deadlineAt - Date.now());
+  const timeoutMs = Math.min(FINANCIAL_PROJECTION_REQUEST_TIMEOUT_MS, remainingMs);
+  const signal = AbortSignal.timeout(timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(asaasApiUrl(config, path), {
+      method: "GET",
+      signal,
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": `SETT-BNApp/1.0 (Supabase Edge; ${config.environment})`,
+        access_token: ASAAS_API_KEY,
+      },
+    });
+  } catch (error) {
+    if ((error as Error)?.name === "TimeoutError" || (error as Error)?.name === "AbortError") {
+      throw new HttpError(503, "Snapshot financeiro indisponível: timeout no provedor.");
+    }
+    throw error;
+  }
+
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const firstErr = data?.errors?.[0];
+    console.error("financial projection Asaas API error", {
+      status: res.status,
+      code: firstErr?.code || null,
+      endpoint: path.split("?")[0],
+    });
+    throw new HttpError(res.status >= 500 ? 502 : 409, "Snapshot financeiro indisponível: erro no provedor.");
+  }
+  return data;
+}
+
+function validateProviderPaymentScope(
+  providerPayment: AsaasFinancialPayment,
+  localPayment: LocalFinancialPayment | undefined,
+) {
+  if (!localPayment || providerPayment.id !== localPayment.asaas_payment_id) {
+    throw new HttpError(409, "Snapshot financeiro indisponível: pagamento Asaas divergente.");
+  }
+  if (!localPayment.asaas_customer_id) {
+    throw new HttpError(409, "Snapshot financeiro indisponível: cliente local ausente.");
+  }
+  if (providerPayment.customer !== localPayment.asaas_customer_id) {
+    throw new HttpError(409, "Snapshot financeiro indisponível: cliente Asaas divergente.");
+  }
+}
+
+function validateProviderGroupScope(
+  groupId: string,
+  groupPayments: AsaasFinancialPayment[],
+  expectedCustomerId: string,
+) {
+  if (groupPayments.length === 0) throw new HttpError(409, "Snapshot financeiro indisponível: grupo Asaas vazio.");
+  const seen = new Set<string>();
+  for (const payment of groupPayments) {
+    if (!payment.id || seen.has(payment.id)) {
+      throw new HttpError(409, "Snapshot financeiro indisponível: grupo Asaas duplicado.");
+    }
+    seen.add(payment.id);
+    if (payment.installment !== groupId) {
+      throw new HttpError(409, "Snapshot financeiro indisponível: grupo Asaas divergente.");
+    }
+    if (payment.customer !== expectedCustomerId) {
+      throw new HttpError(409, "Snapshot financeiro indisponível: cliente do grupo Asaas divergente.");
+    }
+  }
+}
+
+async function getFinancialProjection(body: any) {
+  const companyId = body.companyId;
+  if (!companyId || !UUID_RE.test(companyId)) throw new HttpError(400, "companyId inválido.");
+  const deadlineAt = Date.now() + FINANCIAL_PROJECTION_DEADLINE_MS;
+
+  const { data: localRows, error: localError } = await supabaseAdmin
+    .from("payments")
+    .select("id, student_id, company_id, asaas_payment_id, asaas_customer_id, billing_type, installment_count, invoice_status, status, value, due_date, created_at")
+    .eq("company_id", companyId)
+    .eq("billing_type", "CREDIT_CARD")
+    .order("created_at", { ascending: false })
+    .limit(ASAAS_FINANCIAL_PROJECTION_LOCAL_LIMIT);
+
+  if (localError) throw new HttpError(500, `Falha ao ler pagamentos locais: ${localError.message}`);
+
+  const localPayments = (localRows || []) as LocalFinancialPayment[];
+  const paymentsMissingCustomer = localPayments.filter((payment) => !payment.asaas_customer_id && payment.student_id);
+  if (paymentsMissingCustomer.length > 0) {
+    const studentIds = [...new Set(paymentsMissingCustomer.map((payment) => payment.student_id).filter(Boolean) as string[])];
+    const { data: students, error: studentsError } = await supabaseAdmin
+      .from("students")
+      .select("id, company_id, asaas_customer_id")
+      .eq("company_id", companyId)
+      .in("id", studentIds);
+    if (studentsError) throw new HttpError(500, "Snapshot financeiro indisponível: falha ao resolver clientes locais.");
+    const customerByStudentId = new Map((students || [])
+      .filter((student: any) => student.company_id === companyId && student.asaas_customer_id)
+      .map((student: any) => [student.id, student.asaas_customer_id]));
+    for (const payment of paymentsMissingCustomer) {
+      payment.asaas_customer_id = customerByStudentId.get(payment.student_id as string) || null;
+    }
+  }
+  const providerIds = new Set(localPayments.map((payment) => payment.asaas_payment_id).filter(Boolean) as string[]);
+  const customerIds = [...new Set(localPayments.map((payment) => payment.asaas_customer_id).filter(Boolean) as string[])];
+  const providerPaymentsById = new Map<string, AsaasFinancialPayment>();
+  const providerGroupsById = new Map<string, AsaasFinancialPayment[]>();
+  const unavailableProviderPaymentIds = new Set<string>();
+  const unavailableProviderGroupIds = new Set<string>();
+  const localByProviderId = new Map(localPayments
+    .filter((payment) => payment.asaas_payment_id)
+    .map((payment) => [payment.asaas_payment_id as string, payment]));
+  let localCountExact: number | null = null;
+  try {
+    const { count, error } = await supabaseAdmin
+      .from("payments")
+      .select("id", { count: "exact", head: true })
+      .eq("company_id", companyId)
+      .eq("billing_type", "CREDIT_CARD");
+    if (error) throw error;
+    localCountExact = count ?? null;
+  } catch {
+    throw new HttpError(503, "Snapshot financeiro indisponível: não foi possível validar completude local.");
+  }
+  if (localCountExact == null) {
+    throw new HttpError(503, "Snapshot financeiro indisponível: contagem local indisponível.");
+  }
+  if (localCountExact != null && localCountExact > localPayments.length) {
+    throw new HttpError(409, "Snapshot financeiro indisponível: volume local excede limite seguro.");
+  }
+  for (const local of localPayments) {
+    if (local.asaas_payment_id && !local.asaas_customer_id) unavailableProviderPaymentIds.add(local.asaas_payment_id);
+  }
+
+  for (const customerId of customerIds) {
+    try {
+      const providerPayments = await fetchAsaasPaymentsByCustomer(customerId, deadlineAt);
+      for (const payment of providerPayments) {
+        if (!providerIds.has(payment.id)) continue;
+        validateProviderPaymentScope(payment, localByProviderId.get(payment.id));
+        providerPaymentsById.set(payment.id, payment);
+      }
+    } catch (error) {
+      console.error("financial projection customer fetch failed", {
+        customerRef: customerId.slice(0, 8),
+        ...safeProviderFailure(error),
+      });
+      for (const local of localPayments) {
+        if (local.asaas_customer_id === customerId && local.asaas_payment_id) {
+          unavailableProviderPaymentIds.add(local.asaas_payment_id);
+        }
+      }
+    }
+  }
+
+  const missingProviderIds = [...providerIds].filter((id) =>
+    !providerPaymentsById.has(id) && !unavailableProviderPaymentIds.has(id)
+  );
+  for (const providerId of missingProviderIds) {
+    if (providerPaymentsById.has(providerId)) continue;
+    try {
+      const payment = normalizeAsaasFinancialPayment(await financialProjectionAsaasGet(`/payments/${encodeURIComponent(providerId)}`, deadlineAt));
+      validateProviderPaymentScope(payment, localByProviderId.get(providerId));
+      providerPaymentsById.set(providerId, payment);
+      if (payment.installment && !providerGroupsById.has(payment.installment) && !unavailableProviderGroupIds.has(payment.installment)) {
+        const groupPayments = await fetchAsaasInstallmentPayments(payment.installment, deadlineAt);
+        validateProviderGroupScope(payment.installment, groupPayments, payment.customer || "");
+        if (!groupPayments.some((groupPayment) => groupPayment.id === providerId)) {
+          throw new HttpError(409, "Snapshot financeiro indisponível: grupo Asaas não contém pagamento consultado.");
+        }
+        providerGroupsById.set(payment.installment, groupPayments);
+        for (const groupPayment of groupPayments) {
+          if (!providerIds.has(groupPayment.id)) continue;
+          validateProviderPaymentScope(groupPayment, localByProviderId.get(groupPayment.id));
+          providerPaymentsById.set(groupPayment.id, groupPayment);
+        }
+      }
+    } catch (error) {
+      console.error("financial projection payment fetch failed", {
+        paymentRef: providerId.slice(0, 8),
+        ...safeProviderFailure(error),
+      });
+      unavailableProviderPaymentIds.add(providerId);
+    }
+  }
+
+  const groupIds = [...new Set(
+    [...providerPaymentsById.values()]
+      .map((payment) => payment.installment)
+      .filter(Boolean) as string[],
+  )];
+
+  for (const groupId of groupIds) {
+    if (providerGroupsById.has(groupId)) continue;
+    try {
+      const groupPayments = await fetchAsaasInstallmentPayments(groupId, deadlineAt);
+      const seedPayment = [...providerPaymentsById.values()].find((payment) => payment.installment === groupId);
+      if (!seedPayment?.customer) throw new HttpError(409, "Snapshot financeiro indisponível: cliente do grupo ausente.");
+      validateProviderGroupScope(groupId, groupPayments, seedPayment.customer);
+      providerGroupsById.set(groupId, groupPayments);
+      for (const payment of groupPayments) {
+        if (!providerIds.has(payment.id)) continue;
+        validateProviderPaymentScope(payment, localByProviderId.get(payment.id));
+        providerPaymentsById.set(payment.id, payment);
+      }
+    } catch (error) {
+      console.error("financial projection group fetch failed", {
+        groupRef: groupId.slice(0, 8),
+        ...safeProviderFailure(error),
+      });
+      unavailableProviderGroupIds.add(groupId);
+    }
+  }
+
+  const projection = buildFinancialProjection({
+    localPayments,
+    providerPaymentsById,
+    providerGroupsById,
+    unavailableProviderPaymentIds,
+    unavailableProviderGroupIds,
+  });
+
+  return {
+    source: "asaas-readonly",
+    companyId,
+    generatedAt: new Date().toISOString(),
+    localPaymentCount: localPayments.length,
+    providerPaymentCount: providerPaymentsById.size,
+    providerGroupCount: projection.groupIds.length,
+    entries: projection.entries,
+    unresolved: projection.unresolved,
   };
 }
 
@@ -1149,6 +1509,8 @@ async function syncPayments(body: any) {
       }
 
       for (const ap of asaasPayments) {
+        const providerStatus = asaasPaymentStatus(ap);
+
         // Determine correct installment_count:
         // If payment belongs to an installment group, count how many in the group
         // Otherwise it's a single payment (à vista)
@@ -1168,14 +1530,16 @@ async function syncPayments(body: any) {
           const { error: updateError } = await supabaseAdmin
             .from("payments")
             .update({
-              status: ap.status,
+              status: providerStatus,
               invoice_url: ap.invoiceUrl || null,
               installment_count: installmentCount,
             })
             .eq("id", existing.id);
           if (updateError) throw updateError;
-          if (existing.status !== ap.status && existing.plan_id && existing.company_id) {
-            await applyPaymentStatusEffects(student.id, ap.status, ap.id, existing.plan_id, existing.company_id);
+          if (providerStatus && existing.company_id &&
+            ((existing.status !== providerStatus && existing.plan_id) ||
+              providerStatus === "REFUNDED" || providerStatus === "OVERDUE")) {
+            await applyPaymentStatusEffects(student.id, providerStatus, ap.id, existing.plan_id, existing.company_id);
           }
         } else {
           // Insert new
@@ -1186,7 +1550,7 @@ async function syncPayments(body: any) {
             asaas_payment_id: ap.id,
             billing_type: ap.billingType || null,
             value: Number(ap.value) || 0,
-            status: ap.status || "PENDING",
+            status: providerStatus || "PENDING",
             due_date: ap.dueDate || null,
             invoice_url: ap.invoiceUrl || null,
             installment_count: installmentCount,
@@ -1218,17 +1582,21 @@ Deno.serve(async (req) => {
       "update-customer",
       "create-invoice",
       "sync-payments",
+      "financial-installment-snapshot",
     ]);
     const checkoutActions = new Set(["create-payment", "get-pix-qrcode", "create-card-payment", "get-payment-status"]);
     if (adminActions.has(action)) {
       const tenant = await requireAdminTenant(req, body);
       body.companyId = body.companyId || tenant.companyId;
+      await requireCompanyFeature(supabaseAdmin, tenant.companyId, "hasFinancial");
     } else if (checkoutActions.has(action)) {
       if (body.checkoutToken) {
-        await requireCheckoutToken(body, action);
+        const link = await requireCheckoutToken(body, action);
+        body.renewalOfEnrollmentId = link.renewal_of_enrollment_id;
       } else {
         const tenant = await requireAdminTenant(req, body);
         body.companyId = body.companyId || tenant.companyId;
+        body.renewalOfEnrollmentId = null;
       }
       const forwardedFor = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
       const connectingIp = req.headers.get("cf-connecting-ip")?.trim();
@@ -1264,6 +1632,9 @@ Deno.serve(async (req) => {
       case "sync-payments":
         result = await syncPayments(body);
         break;
+      case "financial-installment-snapshot":
+        result = await getFinancialProjection(body);
+        break;
       default:
         throw new Error(`Ação desconhecida: ${action}`);
     }
@@ -1277,7 +1648,7 @@ Deno.serve(async (req) => {
     return new Response(
       JSON.stringify({ error: message }),
       {
-        status: error instanceof HttpError ? error.status : 400,
+        status: error instanceof HttpError || error instanceof FeatureHttpError ? error.status : 400,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       }
     );

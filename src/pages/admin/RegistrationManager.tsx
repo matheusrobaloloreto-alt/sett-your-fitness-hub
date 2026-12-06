@@ -1,4 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { LeadFiscalConfirmation, type LeadPhoneConfirmation } from "@/components/admin/LeadFiscalConfirmation";
+import { assertCompanyOperationalTransition } from "@/lib/companyOperationsStore";
+import { useCompanyFeatures } from '@/hooks/useCompanyFeatures';
+import { useEffect, useMemo, useRef, useState } from "react";
 import { format, formatDistanceToNow } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { supabase } from "@/integrations/supabase/client";
@@ -24,25 +27,30 @@ import {
   Link2,
   Loader2,
   MessageCircle,
-  Trash2,
+  UsersRound,
   UserPlus,
   UserRoundCheck,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useNavigate } from "react-router-dom";
-import { createPlansLink, openStudentChat } from "@/lib/studentChat";
+import { createPlansLink, openStudentChat, draftCompanyEventSequence, eventDraftPreview } from "@/lib/studentChat";
+import { fetchCompanyCommercialSettings,DEFAULT_COMPANY_COMMERCIAL_SETTINGS } from "@/lib/companyCommercialSettings";
+import { prepareCompanyPreRegistrationDraft } from '@/lib/companyInvitationDraft';
+import type { MessageEvent } from "../../../supabase/functions/_shared/company-product-settings";
 import { loadStudentPreRegistration } from "@/lib/preRegistrationData";
 import {
   fiscalRegistrationUrl,
   preRegistrationUrl,
 } from "@/lib/publicFlowLinks";
 import { cn } from "@/lib/utils";
+import { intercycleAnamnesisPath } from "@/lib/intercycleAnamnesis";
 import {
-  FUNNEL_STAGE_META,
+  resolveFunnelStageMeta,
   FUNNEL_STAGE_ORDER,
   type FunnelStageKey,
   canMoveOperationalStudentToStage,
   canReconcileActiveStage,
+  canTransformRegistrationToLead,
   funnelStageProgress,
   isOpenFunnelStage,
   normalizeLeadSalesStage,
@@ -50,6 +58,9 @@ import {
   stageActionLabel,
   stageNextAction,
 } from "@/lib/salesFunnelView";
+import { useCompanyOperations } from "@/components/admin/operations/OperationsConsumers";
+import { operationalTransitionAllowed, visibleOperationStages } from "@/lib/companyOperations";
+import { AthleticClubStar } from "@/components/AthleticClubStar";
 
 const BUDGET_LABELS: Record<string, string> = {
   "200_300": "R$ 200-300",
@@ -76,6 +87,23 @@ const WAIT_FILTERS: Record<string, { label: string; minHours: number }> = {
   "7d": { label: "7 dias+", minHours: 168 },
 };
 
+type IntercycleResponseSummary = {
+  id: string;
+  submitted_at: string;
+  student_id: string;
+  prescription_evaluation: string;
+  pain_present: boolean;
+  pain_eva: number | null;
+  students?: { full_name?: string } | null;
+};
+type IntercycleQuery<Row> = PromiseLike<{ data: Row[] | null }> & {
+  select: (columns: string) => IntercycleQuery<Row>;
+  eq: (column: string, value: string) => IntercycleQuery<Row>;
+  order: (column: string, options: { ascending: boolean }) => IntercycleQuery<Row>;
+  limit: (count: number) => IntercycleQuery<Row>;
+};
+const intercycleReadDb = supabase as unknown as { from: <Row>(table: "intercycle_anamneses") => IntercycleQuery<Row> };
+
 interface Student {
   entityType: "student" | "lead";
   leadId?: string;
@@ -89,7 +117,7 @@ interface Student {
   fiscal_completed_at: string | null;
   payment_link_sent_at: string | null;
   activated_at: string | null;
-  assessment_due_at: string | null;
+  assessment_material_receipts: { assessment_due_on: string } | null;
   onboarding_instructions_sent_at: string | null;
   selected_plan_id: string | null;
   assigned_trainer_id: string | null;
@@ -137,6 +165,7 @@ type PreparedFiscalAction = {
   phone: string | null;
   link: string;
   message: string;
+  eventDraft: import("@/lib/whatsappChatPanel").CompanyEventDraft;
 };
 
 const ANSWER_LABELS: Record<string, string> = {
@@ -228,6 +257,8 @@ const ANSWER_LABELS: Record<string, string> = {
   budget_range: "Investimento",
   preferred_contact_period: "Melhor horário para contato",
 };
+
+const CLOSING_FUNNEL_STAGES = FUNNEL_STAGE_ORDER;
 
 function waDigits(phone?: string | null): string | null {
   if (!phone) return null;
@@ -442,6 +473,15 @@ export default function RegistrationManager() {
   const { companyId, role, user } = useAuth();
   const { viewingCompany, isViewingCompany } = useMaster();
   const effectiveCompanyId = role === "master" ? (isViewingCompany ? viewingCompany?.id ?? null : null) : companyId ?? null;
+  const invitationCompanyRef=useRef(effectiveCompanyId);invitationCompanyRef.current=effectiveCompanyId;
+  const operationsFeatures = useCompanyFeatures();
+  const operations = useCompanyOperations(effectiveCompanyId, !operationsFeatures.loading && operationsFeatures.hasRegistration);
+  const [commercialSettings,setCommercialSettings]=useState(DEFAULT_COMPANY_COMMERCIAL_SETTINGS);
+  useEffect(()=>{let current=true;setCommercialSettings(DEFAULT_COMPANY_COMMERCIAL_SETTINGS);if(effectiveCompanyId)void fetchCompanyCommercialSettings(effectiveCompanyId).then(value=>{if(current)setCommercialSettings(value.settings);},()=>{if(current)toast.error("Configuração comercial indisponível.");});return()=>{current=false;};},[effectiveCompanyId]);
+  const FUNNEL_STAGE_META = useMemo(
+    () => resolveFunnelStageMeta(commercialSettings.funnel_labels, operations.data),
+    [commercialSettings, operations.data],
+  );
   const navigate = useNavigate();
   const chatRoutePrefix = role === "master" ? "admin" : role || "admin";
   const currentTrainerName = useMemo(() => {
@@ -453,25 +493,53 @@ export default function RegistrationManager() {
   const [generalLink, setGeneralLink] = useState("");
   const [students, setStudents] = useState<Student[]>([]);
   const [selectedLead, setSelectedLead] = useState<Student | null>(null);
+  const [firstContactPreview, setFirstContactPreview] = useState("");
+  const [firstContactPreviewError, setFirstContactPreviewError] = useState("");
+  useEffect(() => {
+    let current = true;
+    setFirstContactPreview(""); setFirstContactPreviewError("");
+    if (!selectedLead || !effectiveCompanyId) return;
+    void draftCompanyEventSequence(effectiveCompanyId, "first_contact", { nome: selectedLead.full_name, primeiro_nome: firstName(selectedLead.full_name), profissional: currentTrainerName }, buildLeadFirstContactMessage(selectedLead,currentTrainerName)).then(message => {
+      if (current) setFirstContactPreview(eventDraftPreview(message));
+    }, () => { if (current) setFirstContactPreviewError("Não foi possível preparar o roteiro da empresa."); });
+    return () => { current = false; };
+  }, [selectedLead,effectiveCompanyId,currentTrainerName]);
   const [phone, setPhone] = useState("");
   const [fiscalStudentId, setFiscalStudentId] = useState("");
   const [fiscalPhone, setFiscalPhone] = useState("");
   const [fiscalLink, setFiscalLink] = useState("");
+  const [renewalStudentId, setRenewalStudentId] = useState("");
+  const [renewalLink, setRenewalLink] = useState("");
+  const [renewalLoading, setRenewalLoading] = useState(false);
   const [copied, setCopied] = useState(false);
   const [fiscalCopied, setFiscalCopied] = useState(false);
   const [creatingLink, setCreatingLink] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [preparedFiscal, setPreparedFiscal] = useState<PreparedFiscalAction | null>(null);
+  const [leadFiscalConfirmation, setLeadFiscalConfirmation] = useState<{ student: StudentWithStage; scope: number } | null>(null);
+  const conversionScopeKey = `${user?.id ?? ''}:${role}:${effectiveCompanyId}`;
+  const conversionScope = useRef({ key: conversionScopeKey, generation: 0, mounted: true });
+  if (conversionScope.current.key !== conversionScopeKey) conversionScope.current = { key: conversionScopeKey, generation: conversionScope.current.generation + 1, mounted: true };
+  const conversionPending = useRef(false);
+  useEffect(() => { conversionScope.current.mounted = true; return () => { conversionScope.current.mounted = false; conversionScope.current.generation++; }; }, []);
+  useEffect(() => { setLeadFiscalConfirmation(null); setPreparedFiscal(null); }, [conversionScopeKey]);
   const [activeStage, setActiveStage] = useState<FunnelStageKey | "all">("all");
+  const [mobileStage, setMobileStage] = useState<FunnelStageKey>("interested");
   const [budgetFilter, setBudgetFilter] = useState("all");
   const [waitFilter, setWaitFilter] = useState("all");
   const [draggingCardId, setDraggingCardId] = useState<string | null>(null);
   const [dragOverStage, setDragOverStage] = useState<FunnelStageKey | null>(null);
   const [movingCardId, setMovingCardId] = useState<string | null>(null);
+  const [intercycleResponses, setIntercycleResponses] = useState<IntercycleResponseSummary[]>([]);
+  const [intercycleStudentId, setIntercycleStudentId] = useState("");
+  const [intercycleLink, setIntercycleLink] = useState("");
+  const [creatingIntercycleLink, setCreatingIntercycleLink] = useState(false);
 
   const loadPipeline = async () => {
     if (!effectiveCompanyId) return;
+    const generation = conversionScope.current.generation;
+    const current = () => conversionScope.current.mounted && conversionScope.current.generation === generation;
     setLoading(true);
     setLoadError(null);
     try {
@@ -484,10 +552,22 @@ export default function RegistrationManager() {
         throw companyResult.error || new Error("Empresa sem slug público configurado.");
       }
       const companyLink = preRegistrationUrl(window.location.origin, companyResult.data.slug);
+      if (!current()) return;
       setGeneralLink(companyLink);
 
+      const loadRows = async (query: () => any) => {
+        const rows = [];
+        const pageSize = 160;
+        for (let offset = 0; ; offset += pageSize) {
+          const { data, error } = await query().range(offset, offset + pageSize - 1);
+          if (error) throw new Error(error.message || "Não foi possível carregar os cadastros.");
+          rows.push(...(data || []));
+          if (!data || data.length < pageSize) return rows;
+        }
+      };
+
       const [studentResult, leadResult] = await Promise.all([
-        (supabase as any)
+        loadRows(() => (supabase as any)
           .from("students")
           .select([
             "id",
@@ -500,7 +580,7 @@ export default function RegistrationManager() {
             "fiscal_completed_at",
             "payment_link_sent_at",
             "activated_at",
-            "assessment_due_at",
+            "assessment_material_receipts(assessment_due_on)",
             "onboarding_instructions_sent_at",
             "selected_plan_id",
             "assigned_trainer_id",
@@ -509,24 +589,22 @@ export default function RegistrationManager() {
           ].join(", "))
           .eq("company_id", effectiveCompanyId)
           .order("created_at", { ascending: false })
-          .limit(160),
-        (supabase as any)
+          .order("id", { ascending: false })),
+        loadRows(() => (supabase as any)
           .from("leads")
           .select("id, full_name, phone, stage, budget_range, preferred_contact_period, contact_outcome, pre_registration_answers, created_at, updated_at")
           .eq("company_id", effectiveCompanyId)
           .is("converted_to_student_id", null)
-          .in("stage", ["interested", "contacted", "fiscal_registration", "fiscal_registration_pending"])
+          .in("stage", ["interested", "contacted", "fiscal_registration", "fiscal_registration_pending", "lost"])
           .order("created_at", { ascending: false })
-          .limit(160),
+          .order("id", { ascending: false })),
       ]);
-      if (studentResult.error) throw studentResult.error;
-      if (leadResult.error) throw leadResult.error;
 
-      const baseStudents = ((studentResult.data || []) as Omit<Student, "entityType">[]).map((student) => ({
+      const baseStudents = (studentResult as Omit<Student, "entityType">[]).map((student) => ({
         ...student,
         entityType: "student" as const,
       }));
-      const leads = ((leadResult.data || []) as LeadRow[]).map((lead): Student => ({
+      const leads = (leadResult as LeadRow[]).map((lead): Student => ({
         entityType: "lead",
         leadId: lead.id,
         id: lead.id,
@@ -539,7 +617,7 @@ export default function RegistrationManager() {
         fiscal_completed_at: null,
         payment_link_sent_at: null,
         activated_at: null,
-        assessment_due_at: null,
+        assessment_material_receipts: null,
         onboarding_instructions_sent_at: null,
         selected_plan_id: null,
         assigned_trainer_id: null,
@@ -554,40 +632,50 @@ export default function RegistrationManager() {
       }));
       const ids = baseStudents.map((student) => student.id);
       if (ids.length === 0) {
+        if (!current()) return;
         setStudents(leads);
         return;
       }
 
+      const loadStudentRows = async (query: (studentIds: string[]) => any) => {
+        const rows = [];
+        for (let offset = 0; offset < ids.length; offset += 100) {
+          const studentIds = ids.slice(offset, offset + 100);
+          rows.push(...await loadRows(() => query(studentIds)));
+        }
+        return rows;
+      };
+
       const [eventResult, anamnesisResult, assessmentResult] = await Promise.all([
-        (supabase as any)
+        loadStudentRows((studentIds) => (supabase as any)
           .from("student_funnel_events")
           .select("id, student_id, event_type, status, error, created_at, processed_at")
           .eq("company_id", effectiveCompanyId)
-          .in("student_id", ids)
+          .in("student_id", studentIds)
           .order("created_at", { ascending: false })
-          .limit(240),
-        (supabase as any)
+          .order("id", { ascending: false })),
+        loadStudentRows((studentIds) => (supabase as any)
           .from("student_anamneses")
-          .select("student_id")
+          .select("id, student_id")
           .eq("company_id", effectiveCompanyId)
-          .in("student_id", ids),
-        (supabase as any)
+          .in("student_id", studentIds)
+          .order("id", { ascending: true })),
+        loadStudentRows((studentIds) => (supabase as any)
           .from("functional_assessments")
-          .select("student_id")
+          .select("id, student_id").eq("status", "completed")
           .eq("company_id", effectiveCompanyId)
-          .in("student_id", ids),
+          .in("student_id", studentIds)
+          .order("id", { ascending: true })),
       ]);
 
-      if (eventResult.error) console.warn("registration funnel events unavailable", eventResult.error);
-      if (anamnesisResult.error) console.warn("registration anamneses unavailable", anamnesisResult.error);
-      if (assessmentResult.error) console.warn("registration assessments unavailable", assessmentResult.error);
       const latestEventByStudent = new Map<string, FunnelEvent>();
-      ((eventResult.error ? [] : eventResult.data || []) as FunnelEvent[]).forEach((event) => {
+      (eventResult as FunnelEvent[]).forEach((event) => {
         if (!latestEventByStudent.has(event.student_id)) latestEventByStudent.set(event.student_id, event);
       });
-      const anamnesisStudents = new Set((anamnesisResult.error ? [] : anamnesisResult.data || []).map((row: any) => row.student_id));
-      const assessedStudents = new Set((assessmentResult.error ? [] : assessmentResult.data || []).map((row: any) => row.student_id));
+      const anamnesisStudents = new Set(anamnesisResult.map((row: any) => row.student_id));
+      const assessedStudents = new Set(assessmentResult.map((row: any) => row.student_id));
 
+      if (!current()) return;
       setStudents([...leads, ...baseStudents.map((student) => ({
         ...student,
         hasAnamnesis: anamnesisStudents.has(student.id),
@@ -596,9 +684,9 @@ export default function RegistrationManager() {
       }))]);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Nao foi possivel carregar os cadastros.";
-      setLoadError(message);
+      if (current()) { setStudents([]); setLoadError(message); }
     } finally {
-      setLoading(false);
+      if (current()) setLoading(false);
     }
   };
 
@@ -607,7 +695,42 @@ export default function RegistrationManager() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectiveCompanyId]);
 
-  const stagedStudents = useMemo<StudentWithStage[]>(() => {
+  const createAndCopyIntercycleLink = async () => {
+    if (!effectiveCompanyId || !intercycleStudentId) return;
+    setCreatingIntercycleLink(true);
+    try {
+      const { data, error } = await supabase.functions.invoke("intercycle-anamnesis", {
+        body: { action: "create-link", company_id: effectiveCompanyId, student_id: intercycleStudentId },
+      });
+      if (error || !/^[a-f0-9]{64}$/i.test(String(data?.token || ""))) {
+        throw error || new Error("Convite interciclos inválido.");
+      }
+      const link = new URL(intercycleAnamnesisPath(data.token), window.location.origin).toString();
+      setIntercycleLink(link);
+      await navigator.clipboard.writeText(link);
+      toast.success(data.replaced_previous
+        ? "Novo link copiado. O convite anterior deste ciclo foi substituído."
+        : "Link da anamnese interciclos copiado.");
+    } catch (error) {
+      const context = error && typeof error === "object" && "context" in error
+        ? (error as { context?: { json?: () => Promise<{ error?: string }> } }).context
+        : null;
+      const response = context?.json ? await context.json().catch(() => null) : null;
+      toast.error(response?.error || (error instanceof Error ? error.message : "Não foi possível gerar o link interciclos."));
+    } finally {
+      setCreatingIntercycleLink(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!effectiveCompanyId) { setIntercycleResponses([]); return; }
+    void intercycleReadDb.from<IntercycleResponseSummary>("intercycle_anamneses")
+      .select("id,submitted_at,student_id,prescription_evaluation,pain_present,pain_eva,students(full_name)")
+      .eq("company_id", effectiveCompanyId).order("submitted_at", { ascending: false }).limit(12)
+      .then(({ data }) => setIntercycleResponses(data || []));
+  }, [effectiveCompanyId]);
+
+  const stageFilteredStudents = useMemo<StudentWithStage[]>(() => {
     const thirtyDaysAgo = Date.now() - 30 * 24 * 60 * 60 * 1000;
     const budgetPriority: Record<string, number> = { "400_500": 3, "300_400": 2, "200_300": 1 };
     return students
@@ -620,13 +743,13 @@ export default function RegistrationManager() {
         return { ...student, stage, nextAction, progress: funnelStageProgress(stage) };
       })
       .filter((student) => {
-        if (activeStage !== "all" && student.stage !== activeStage) return false;
         if (budgetFilter !== "all" && student.budget_range !== budgetFilter) return false;
         if (waitFilter !== "all") {
           const filter = WAIT_FILTERS[waitFilter];
           if (filter && waitHours(student) < filter.minHours) return false;
         }
         if (isOpenFunnelStage(student.stage)) return true;
+        if (student.stage === "lost") return true;
         if (student.stage === "active_onboarding") return true;
         if (student.stage === "active" && student.activated_at) return new Date(student.activated_at).getTime() >= thirtyDaysAgo;
         return false;
@@ -638,7 +761,19 @@ export default function RegistrationManager() {
         }
         return new Date(a.created_at).getTime() - new Date(b.created_at).getTime();
       });
-  }, [students, activeStage, budgetFilter, waitFilter]);
+  }, [students, budgetFilter, waitFilter]);
+
+  const stagedStudents = useMemo(
+    () => stageFilteredStudents.filter((student) => activeStage === "all" || student.stage === activeStage),
+    [activeStage, stageFilteredStudents],
+  );
+
+  const stageCounts = useMemo(() => {
+    const counts = new Map<FunnelStageKey, number>();
+    FUNNEL_STAGE_ORDER.forEach((stage) => counts.set(stage, 0));
+    stageFilteredStudents.forEach((student) => counts.set(student.stage, (counts.get(student.stage) || 0) + 1));
+    return counts;
+  }, [stageFilteredStudents]);
 
   const studentsByStage = useMemo(() => {
     const grouped = new Map<FunnelStageKey, StudentWithStage[]>();
@@ -647,11 +782,23 @@ export default function RegistrationManager() {
     return grouped;
   }, [stagedStudents]);
 
+  const configuredStages = operations.data?.version ? visibleOperationStages(operations.data.settings, Object.fromEntries(stageCounts)).map(s=>s.code) : CLOSING_FUNNEL_STAGES;
+  const desktopStages = activeStage === "all" ? configuredStages : configuredStages.filter((stage) => stage === activeStage);
+  const requestedMobileStage = activeStage === "all" ? mobileStage : activeStage;
+  const mobileSelectedStage = configuredStages.includes(requestedMobileStage) ? requestedMobileStage : configuredStages[0];
+
   const cardIdFor = (student: Pick<StudentWithStage, "entityType" | "id" | "leadId">) =>
     `${student.entityType}:${student.leadId || student.id}`;
 
   const moveCardToStage = async (student: StudentWithStage, targetStage: FunnelStageKey) => {
+    if (!effectiveCompanyId || movingCardId) return;
     if (student.stage === targetStage) return;
+    if (operationsFeatures.loading || !operationsFeatures.hasRegistration || !operations.data || operations.error) { toast.error("Política operacional indisponível. Recarregue antes de mover."); return; }
+    if (!operationalTransitionAllowed(operations.data.settings, student.stage, targetStage)) { toast.error("Transição desabilitada pela empresa."); return; }
+    if (targetStage === "lost" && !canTransformRegistrationToLead(student)) {
+      toast.error("Aluno em acompanhamento não pode ser transformado em lead. Revise a matrícula no perfil.");
+      return;
+    }
     if (
       student.entityType === "student" &&
       !canMoveOperationalStudentToStage(student.status, targetStage)
@@ -662,9 +809,40 @@ export default function RegistrationManager() {
     const cardId = cardIdFor(student);
     setMovingCardId(cardId);
     try {
+      if (targetStage === "lost" || student.stage === "lost") {
+        if (targetStage !== "lost" && targetStage !== "contacted") {
+          toast.error("Retome o contato antes de avançar este lead no funil.");
+          return;
+        }
+        const { data, error } = await (supabase as any).rpc("set_registration_lead_stage", {
+          _company_id: effectiveCompanyId,
+          _entity_type: student.entityType,
+          _record_id: student.leadId || student.id,
+          _expected_stage: student.stage,
+          _target_stage: targetStage,
+        });
+        if (error) throw new Error(error.message || "Não foi possível atualizar o lead.");
+        if (data?.id !== (student.leadId || student.id) || data?.stage !== targetStage) {
+          throw new Error("A mudança de etapa não foi confirmada. Atualize a esteira.");
+        }
+        setActiveStage(targetStage);
+        setMobileStage(targetStage);
+        setBudgetFilter("all");
+        setWaitFilter("all");
+        await loadPipeline();
+        toast.success(targetStage === "lost"
+          ? "Perfil preservado em Leads. Nenhuma mensagem foi enviada."
+          : "Contato retomado. Nenhuma mensagem foi enviada.");
+        return;
+      }
+
       if (targetStage === "active") {
         if (student.entityType !== "student" || !canReconcileActiveStage(student.status)) {
           toast.error("Para evitar liberar aluno sem pagamento, somente cadastros já ativos podem ser reconciliados diretamente.");
+          return;
+        }
+        if (student.stage === "active_onboarding" && !student.hasAssessment) {
+          toast.error("Conclua a avaliação funcional antes de tirar o aluno do onboarding.");
           return;
         }
         const { error } = await (supabase as any)
@@ -788,7 +966,26 @@ export default function RegistrationManager() {
     return personalized;
   };
 
-  const openChatWithStudent = async (student: Student, message = "") => {
+  const createRenewalLink = async () => {
+    if (!renewalStudentId) throw new Error("Selecione o aluno que receberá a renovação.");
+    setRenewalLoading(true);
+    try {
+      const link = await createPlansLink(renewalStudentId, {});
+      setRenewalLink(link);
+      await navigator.clipboard?.writeText(link);
+      toast.success("Link de renovação criado e copiado.");
+      return link;
+    } finally {
+      setRenewalLoading(false);
+    }
+  };
+
+  const openChatWithStudent = async (student: Student, message = "", event?: MessageEvent, values: Record<string, string> = {}) => {
+    let eventDraft: import("@/lib/whatsappChatPanel").CompanyEventDraft | undefined;
+    if (event) {
+      if (!effectiveCompanyId) throw new Error("Selecione uma empresa antes de preparar a mensagem.");
+      eventDraft = await draftCompanyEventSequence(effectiveCompanyId, event, { nome: student.full_name, primeiro_nome: firstName(student.full_name), profissional: currentTrainerName, ...values }, message);
+    }
     const digits = waDigits(student.whatsapp || student.phone || phone);
     await openStudentChat({
       navigate,
@@ -797,6 +994,8 @@ export default function RegistrationManager() {
       phone: digits,
       contactName: student.full_name,
       message,
+      companyId: effectiveCompanyId || undefined,
+      eventDraft,
       onNoChat: () => toast.error("Informe um telefone valido para abrir a conversa interna."),
     });
   };
@@ -825,37 +1024,48 @@ export default function RegistrationManager() {
     });
   };
 
-  const showPreparedFiscalAction = (params: {
+  const showPreparedFiscalAction = async (params: {
     studentId: string;
     fullName: string;
     phone: string | null;
     token: string;
-  }) => {
+  }, isCurrent: () => boolean = () => true) => {
     const link = fiscalRegistrationUrl(window.location.origin, params.token);
+    if (!effectiveCompanyId) throw new Error("Selecione uma empresa antes de preparar o cadastro.");
+    const eventDraft = await draftCompanyEventSequence(effectiveCompanyId, "fiscal_invite", { nome: params.fullName, primeiro_nome: firstName(params.fullName), link }, `Oi, ${firstName(params.fullName)}! Complete os dados fiscais e escolha seu plano neste link: ${link}`);
+    if (!isCurrent()) return;
     setPreparedFiscal({
       studentId: params.studentId,
       fullName: params.fullName,
       phone: params.phone,
       link,
-      message: `Oi, ${firstName(params.fullName)}! Vamos seguir com seu cadastro BN. Complete os dados fiscais e escolha seu plano neste link: ${link}`,
+      message: eventDraftPreview(eventDraft),
+      eventDraft,
     });
   };
 
-  const prepareFiscalForLead = async (student: StudentWithStage) => {
-    const { data, error } = await supabase.functions.invoke("public-registration", {
-      body: { action: "convert-lead", leadId: student.leadId || student.id },
-    });
-    if (error || !data?.token || !data?.studentId) {
-      throw new Error(data?.error || error?.message || "Não foi possível preparar o cadastro fiscal.");
-    }
-    showPreparedFiscalAction({
-      studentId: data.studentId,
-      fullName: student.full_name,
-      phone: waDigits(student.whatsapp || student.phone),
-      token: data.token,
-    });
-    toast.success("Cadastro preparado. Escolha se quer copiar ou abrir a conversa.");
-    await loadPipeline();
+  const prepareFiscalForLead = async (student: StudentWithStage, confirmation: LeadPhoneConfirmation, dialogCurrent: () => boolean) => {
+    if (!effectiveCompanyId) throw new Error("Empresa obrigatória.");
+    if (conversionPending.current) throw new Error("Já existe um cadastro sendo preparado. Aguarde a conclusão.");
+    const generation = conversionScope.current.generation;
+    const isCurrent = () => dialogCurrent() && conversionScope.current.mounted && conversionScope.current.generation === generation;
+    if (!isCurrent()) return;
+    conversionPending.current = true;
+    try {
+      await assertCompanyOperationalTransition(effectiveCompanyId, student.stage, "fiscal_registration_pending");
+      if (!isCurrent()) return;
+      const { data, error } = await supabase.functions.invoke("public-registration", {
+        body: { action: "convert-lead", leadId: student.leadId || student.id, phoneCountry: confirmation.phoneCountry, phoneFormat: confirmation.phoneFormat, confirmedPhone: confirmation.phoneDigits },
+      });
+      if (!isCurrent()) return;
+      if (error || !data?.token || !data?.studentId) throw new Error(data?.error || error?.message || "Não foi possível preparar o cadastro fiscal.");
+      if (data.phoneDigits !== confirmation.phoneDigits) throw new Error("O telefone confirmado diverge do cadastro preparado. Confira o Lead antes de tentar novamente.");
+      await showPreparedFiscalAction({ studentId: data.studentId, fullName: student.full_name, phone: data.phoneDigits, token: data.token }, isCurrent);
+      if (!isCurrent()) return;
+      setLeadFiscalConfirmation(null);
+      toast.success("Cadastro preparado. Escolha se quer copiar ou abrir a conversa.");
+      await loadPipeline();
+    } finally { conversionPending.current = false; }
   };
 
   const prepareFiscalForStudent = async (student: StudentWithStage) => {
@@ -865,7 +1075,7 @@ export default function RegistrationManager() {
     if (error || !data?.token) {
       throw new Error(data?.error || error?.message || "Não foi possível preparar o cadastro fiscal.");
     }
-    showPreparedFiscalAction({
+    await showPreparedFiscalAction({
       studentId: student.id,
       fullName: student.full_name,
       phone: waDigits(student.whatsapp || student.phone),
@@ -873,49 +1083,21 @@ export default function RegistrationManager() {
     });
   };
 
-  const removeFromPipeline = async (student: StudentWithStage) => {
-    const isLead = student.entityType === "lead";
-    const confirmed = window.confirm(
-      isLead
-        ? `Excluir definitivamente o pré-cadastro de ${student.full_name}?`
-        : `Arquivar ${student.full_name}? O histórico será preservado.`,
-    );
-    if (!confirmed) return;
-
-    try {
-      if (isLead) {
-        const { error } = await (supabase as any)
-          .from("leads")
-          .delete()
-          .eq("id", student.leadId || student.id)
-          .eq("company_id", effectiveCompanyId)
-          .is("converted_to_student_id", null);
-        if (error) throw error;
-        toast.success("Pré-cadastro excluído.");
-      } else {
-        const { error } = await (supabase as any)
-          .from("students")
-          .update({ status: "inactive", sales_stage: "lost", updated_at: new Date().toISOString() })
-          .eq("id", student.id)
-          .eq("company_id", effectiveCompanyId);
-        if (error) throw error;
-        toast.success("Perfil arquivado sem apagar o histórico.");
-      }
-      await loadPipeline();
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Não foi possível remover da esteira.");
-    }
-  };
-
   const handleStageAction = async (student: StudentWithStage) => {
     try {
+      if (student.stage === "lost") {
+        await moveCardToStage(student, "contacted");
+        return;
+      }
       if (student.entityType === "lead" && student.stage === "interested") {
+        if (!effectiveCompanyId) throw new Error("Empresa obrigatória.");
+        await assertCompanyOperationalTransition(effectiveCompanyId, student.stage, "contacted");
         const { data, error } = await supabase.functions.invoke("public-registration", {
           body: { action: "mark-lead-contacted", leadId: student.leadId || student.id, outcome: "in_conversation" },
         });
         if (error || !data?.id) throw new Error(data?.error || error?.message || "Não foi possível registrar o contato.");
         await loadPipeline();
-        await openChatWithStudent(student, buildLeadFirstContactMessage(student, currentTrainerName));
+        await openChatWithStudent(student, buildLeadFirstContactMessage(student, currentTrainerName), "first_contact");
         toast.success("Contato registrado. A conversa foi aberta com o roteiro em rascunho.");
         return;
       }
@@ -924,7 +1106,7 @@ export default function RegistrationManager() {
         student.entityType === "lead"
         && (student.stage === "contacted" || student.stage === "fiscal_registration_pending")
       ) {
-        await prepareFiscalForLead(student);
+        if (!conversionPending.current) setLeadFiscalConfirmation({ student, scope: conversionScope.current.generation });
         return;
       }
 
@@ -937,18 +1119,17 @@ export default function RegistrationManager() {
         const paymentLink = await createPlansLink(student.id);
         await openChatWithStudent(
           student,
-          `Oi, ${firstName(student.full_name)}! Seu cadastro fiscal esta concluido. Agora escolha seu plano e faca o pagamento com Pix pelo Asaas: ${paymentLink}\n\nDepois da confirmacao, voce passa para aluno ativo e recebe as instrucoes finais da Avaliacao de Movimento. O prazo para avaliacao e inicio do treino e de ate 5 dias uteis.`,
+          `Oi, ${firstName(student.full_name)}! Seu cadastro fiscal está concluído. Escolha seu plano e faça o pagamento com Pix pelo Asaas: ${paymentLink}\n\nApós a confirmação, você recebe as instruções da avaliação de movimento. Os prazos começam quando a equipe recebe o material completo.`,
+          "payment_link", { link: paymentLink },
         );
         return;
       }
 
       if (student.stage === "active_onboarding") {
-        const due = student.assessment_due_at
-          ? format(new Date(`${student.assessment_due_at}T00:00:00`), "dd/MM/yyyy", { locale: ptBR })
-          : "em ate 5 dias uteis";
         await openChatWithStudent(
           student,
-          `Oi, ${firstName(student.full_name)}! Pagamento confirmado. O proximo passo e a avaliacao de movimento. Me envie os videos/fotos conforme as instrucoes; o prazo para avaliacao e inicio do treino e ${due}.`,
+          `Oi, ${firstName(student.full_name)}! Pagamento confirmado. O próximo passo é a avaliação de movimento. Envie os vídeos e fotos conforme as instruções. A avaliação leva até 2 dias úteis após o recebimento do material completo.`,
+          "assessment_onboarding", { data: "a confirmar após o recebimento do material" },
         );
         return;
       }
@@ -969,12 +1150,18 @@ export default function RegistrationManager() {
       toast.error("Digite um WhatsApp para enviar o link universal.");
       return;
     }
+    if(!effectiveCompanyId){toast.error('Selecione uma empresa.');return;}
+    const target=effectiveCompanyId;
+    let message:string;
+    try{message=await prepareCompanyPreRegistrationDraft(target,generalLink);}
+    catch{toast.error('Não foi possível preparar o convite da empresa. Tente novamente.');return;}
+    if(invitationCompanyRef.current!==target)return;
     await openStudentChat({
       navigate,
       routePrefix: chatRoutePrefix,
       studentId: null,
       phone: digits,
-      message: `Oi! Para aplicar para o acompanhamento da BN, preencha este pré-cadastro rapidinho: ${generalLink}\n\nDepois que voce enviar, seu perfil entra na nossa lista de interessados e a equipe chama voce por aqui para seguir com cadastro, plano, pagamento Asaas e avaliacao de movimento.`,
+      message,
       onNoChat: () => toast.error("Informe um telefone valido para abrir a conversa interna."),
     });
   };
@@ -1004,6 +1191,7 @@ export default function RegistrationManager() {
         routePrefix: chatRoutePrefix,
         studentId: selected.id,
         phone: waDigits(fiscalPhone || selected.whatsapp || selected.phone),
+        companyId:effectiveCompanyId || undefined,messageEvent:"fiscal_invite",messageValues:{nome:selected.full_name,primeiro_nome:firstName(selected.full_name),link:targetLink},
         message: `Oi, ${firstName(selected.full_name)}! Agora vamos completar seu cadastro com os dados fiscais que o Asaas precisa. Depois você escolhe o plano e faz o pagamento por aqui: ${targetLink}`,
         onNoChat: () => toast.error("Informe um telefone válido para abrir a conversa interna."),
       });
@@ -1022,6 +1210,258 @@ export default function RegistrationManager() {
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Não foi possível gerar o cadastro fiscal.");
     }
+  };
+
+  const renderFunnelStageColumn = (stage: FunnelStageKey, layout: "desktop" | "mobile") => {
+    const Icon = stageIcon(stage);
+    const rows = studentsByStage.get(stage) || [];
+    const emptyText = dragOverStage === stage ? "Solte aqui para mover." : "Sem pessoas aqui.";
+    return (
+      <div
+        key={`${layout}-${stage}`}
+        className={cn(
+          "min-h-[220px] rounded-lg border bg-background transition-colors",
+          layout === "desktop" ? "w-[21rem] shrink-0 lg:w-[22rem] xl:w-[23rem]" : "w-full",
+          activeStage !== "all" && layout === "desktop" && "md:w-full",
+          dragOverStage === stage ? "border-primary bg-primary/5 ring-2 ring-primary/20" : "border-border",
+        )}
+        onDragOver={(event) => {
+          event.preventDefault();
+          if (dragOverStage !== stage) setDragOverStage(stage);
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+            setDragOverStage(null);
+          }
+        }}
+        onDrop={(event) => {
+          event.preventDefault();
+          const id = event.dataTransfer.getData("text/plain") || draggingCardId;
+          const dragged = stagedStudents.find((item) => cardIdFor(item) === id);
+          if (dragged) void moveCardToStage(dragged, stage);
+          else setDragOverStage(null);
+        }}
+      >
+        <div className={cn("border-b px-3 py-3", stageTone(stage))}>
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex items-start gap-2">
+                <Icon className="mt-0.5 h-4 w-4 shrink-0" />
+                <h3 className="text-sm font-semibold leading-snug text-foreground">{FUNNEL_STAGE_META[stage].label}</h3>
+              </div>
+              <p className="mt-1 text-xs leading-snug text-muted-foreground">{FUNNEL_STAGE_META[stage].description}</p>
+            </div>
+            <span className="shrink-0 rounded-full bg-background/80 px-2 py-0.5 font-mono-data text-xs text-foreground">
+              {rows.length}
+            </span>
+          </div>
+        </div>
+
+        <div className="space-y-2 p-2">
+          {rows.length === 0 ? (
+            <p className="rounded-md border border-dashed border-border p-3 text-center text-xs text-muted-foreground">
+              {emptyText}
+            </p>
+          ) : rows.map((student) => (
+            <div
+              key={cardIdFor(student)}
+              draggable
+              className={cn(
+                "w-full cursor-grab rounded-lg border border-border bg-card p-3 text-left transition hover:border-primary/45 hover:bg-primary/5 active:cursor-grabbing",
+                draggingCardId === cardIdFor(student) && "opacity-50 ring-2 ring-primary/20",
+                movingCardId === cardIdFor(student) && "pointer-events-none opacity-60",
+              )}
+              onDragStart={(event) => {
+                const target = event.target as HTMLElement;
+                if (target.closest("button, input, [role='combobox'], [role='option']")) {
+                  event.preventDefault();
+                  return;
+                }
+                const cardId = cardIdFor(student);
+                setDraggingCardId(cardId);
+                event.dataTransfer.effectAllowed = "move";
+                event.dataTransfer.setData("text/plain", cardId);
+              }}
+              onDragEnd={() => {
+                setDraggingCardId(null);
+                setDragOverStage(null);
+              }}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <p className="min-w-0 break-words text-sm font-semibold leading-snug text-foreground">{student.full_name}</p>
+                    {student.entityType === "student" && (
+                      <AthleticClubStar studentId={student.id} companyId={effectiveCompanyId} className="shrink-0" />
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-xs text-muted-foreground">Entrou {relativeDate(student.created_at)}</p>
+                </div>
+                <Badge variant="outline" className={cn("shrink-0 border whitespace-normal text-center leading-tight", stageTone(student.stage))}>
+                  {FUNNEL_STAGE_META[student.stage].shortLabel}
+                </Badge>
+              </div>
+
+              <Progress value={student.progress} className="mt-3 h-1.5" />
+
+              {student.entityType === "lead" ? (
+                <div className="mt-3 grid gap-1.5 text-[11px] text-muted-foreground">
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2">
+                    <span>Investimento</span>
+                    <span className="break-words text-right font-mono-data">{BUDGET_LABELS[student.budget_range || ""] || "não informado"}</span>
+                  </div>
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2">
+                    <span>Melhor contato</span>
+                    <span className="break-words text-right font-mono-data">{CONTACT_PERIOD_LABELS[student.preferred_contact_period || ""] || "não informado"}</span>
+                  </div>
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2">
+                    <span>Espera</span>
+                    <span className="font-mono-data">{waitLabel(student)}</span>
+                  </div>
+                  {student.stage === "contacted" && (
+                    <div className="space-y-1 pt-1">
+                      <span>Classificação</span>
+                      <Select
+                        value={student.contact_outcome || "in_conversation"}
+                        onValueChange={async (outcome) => {
+                          const { error } = await supabase.functions.invoke("public-registration", {
+                            body: { action: "mark-lead-contacted", leadId: student.leadId || student.id, outcome },
+                          });
+                          if (error) toast.error("Não foi possível atualizar a classificação.");
+                          else await loadPipeline();
+                        }}
+                      >
+                        <SelectTrigger className="h-8 rounded-lg text-xs"><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="in_conversation">Em conversa</SelectItem>
+                          <SelectItem value="no_response">Sem resposta</SelectItem>
+                          <SelectItem value="follow_up">Retornar depois</SelectItem>
+                          <SelectItem value="qualified">Qualificado</SelectItem>
+                          <SelectItem value="not_fit">Sem perfil</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="mt-3 grid gap-1.5 text-[11px] text-muted-foreground">
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2">
+                    <span>Fiscal</span>
+                    <span className="font-mono-data">{student.fiscal_completed_at ? "ok" : "pendente"}</span>
+                  </div>
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2">
+                    <span>Pagamento</span>
+                    <span className="break-words text-right font-mono-data">{student.activated_at ? "confirmado" : student.payment_link_sent_at ? "link enviado" : "pendente"}</span>
+                  </div>
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2">
+                    <span>Anamnese</span>
+                    <span className="font-mono-data">{student.hasAnamnesis ? "ok" : "pendente"}</span>
+                  </div>
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2">
+                    <span>Avaliacao</span>
+                    <span className="break-words text-right font-mono-data">{student.hasAssessment ? "ok" : student.assessment_material_receipts
+                      ? `até ${format(new Date(`${student.assessment_material_receipts.assessment_due_on}T00:00:00`), "dd/MM")}`
+                      : student.stage === "active_onboarding" ? "aguardando material" : "pendente"}</span>
+                  </div>
+                </div>
+              )}
+
+              {student.latestEvent && (
+                <div className={cn(
+                  "mt-3 rounded-md border px-2 py-1.5 text-[11px]",
+                  student.latestEvent.status === "failed"
+                    ? "border-destructive/25 bg-destructive/5 text-destructive"
+                    : "border-border bg-secondary/35 text-muted-foreground",
+                )}>
+                  <p className="break-words font-medium text-foreground">
+                    Ultimo evento: {student.latestEvent.event_type.replace(/_/g, " ")}
+                  </p>
+                  <p>{student.latestEvent.status} - {formatDate(student.latestEvent.processed_at || student.latestEvent.created_at)}</p>
+                  {student.latestEvent.error && <p className="break-words">{student.latestEvent.error}</p>}
+                </div>
+              )}
+
+              <div className="mt-3 space-y-2">
+                <span className="block break-words text-xs font-medium leading-snug text-foreground">{student.nextAction}</span>
+                <div className="grid grid-cols-1 gap-1.5">
+                  {(student.entityType === "lead" || student.hasAnamnesis) && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="min-h-8 h-auto w-full justify-start whitespace-normal px-2 py-1.5 text-left text-xs leading-snug"
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        void openPreRegistration(student);
+                      }}
+                    >
+                      <Eye className="mr-1 h-3.5 w-3.5" />
+                      <span>Ver pré-cadastro</span>
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="min-h-8 h-auto w-full whitespace-normal px-2 py-1.5 text-xs leading-snug"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      void openChatWithStudent(student);
+                    }}
+                  >
+                    <MessageCircle className="mr-1 h-3.5 w-3.5" />
+                    <span>Abrir conversa</span>
+                  </Button>
+                  {student.entityType === "student" && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="min-h-8 h-auto w-full whitespace-normal px-2 py-1.5 text-xs leading-snug"
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        navigate(`/${chatRoutePrefix}/students/${student.id}`);
+                      }}
+                    >
+                      Abrir perfil
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="default"
+                    className="min-h-8 h-auto w-full whitespace-normal px-2 py-1.5 text-xs leading-snug"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      void handleStageAction(student);
+                    }}
+                  >
+                    {student.entityType === "lead" && student.stage === "fiscal_registration_pending"
+                      ? "Preparar cadastro fiscal"
+                      : stageActionLabel(student.stage)}
+                  </Button>
+                  {student.stage !== "lost" && <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={!canTransformRegistrationToLead(student)}
+                    title={!canTransformRegistrationToLead(student) ? "Aluno em acompanhamento: revise a matrícula no perfil." : undefined}
+                    className="min-h-8 h-auto w-full whitespace-normal px-2 py-1.5 text-xs leading-snug"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      void moveCardToStage(student, "lost");
+                    }}
+                  >
+                    <UsersRound className="mr-1 h-3.5 w-3.5" />
+                    <span>Transformar em lead</span>
+                  </Button>}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
   };
 
   return (
@@ -1058,7 +1498,7 @@ export default function RegistrationManager() {
               <Label>Enviar para um WhatsApp avulso</Label>
               <Input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="(DDD) 9 xxxx-xxxx" inputMode="tel" />
             </div>
-            <Button disabled={!generalLink} onClick={sendPreRegistrationLink} className="self-end bg-[#25D366] text-white hover:bg-[#25D366]/90">
+            <Button disabled={!generalLink} onClick={()=>void sendPreRegistrationLink().catch(cause=>toast.error(cause instanceof Error?cause.message:"Não foi possível preparar o convite."))} className="self-end bg-[#25D366] text-white hover:bg-[#25D366]/90">
               <MessageCircle className="mr-2 h-4 w-4" />
               Abrir conversa
             </Button>
@@ -1071,397 +1511,262 @@ export default function RegistrationManager() {
       </Card>
 
       <Card className="rounded-2xl border-border bg-card">
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">Cadastro fiscal, escolha do plano e pagamento</CardTitle>
-        </CardHeader>
+        <CardHeader className="pb-3"><CardTitle className="flex items-center gap-2 text-base"><ClipboardCheck className="h-4 w-4 text-primary" /> Anamnese interciclos <Badge variant="outline">alunos ativos</Badge></CardTitle></CardHeader>
         <CardContent className="space-y-4">
-          <p className="text-sm text-muted-foreground">
-            Esta é a segunda etapa. Use depois do pré-cadastro e do primeiro contato para coletar os dados do Asaas, liberar os planos e seguir para o pagamento.
-          </p>
-
-          <div className="grid gap-3 sm:grid-cols-2">
+          <p className="mb-3 text-xs text-muted-foreground">Respostas entre ciclos aparecem aqui junto das outras anamneses para a equipe, mas não entram no funil nem criam/duplicam Interessados.</p>
+          <div className="grid gap-3 sm:grid-cols-[1fr_auto]">
             <div className="space-y-1.5">
-              <Label>Pessoa</Label>
-              <Select
-                value={fiscalStudentId}
-                onValueChange={(id) => {
-                  const selected = students.find((student) => student.entityType === "student" && student.id === id);
-                  setFiscalStudentId(id);
-                  setFiscalPhone(selected?.whatsapp || selected?.phone || "");
-                  setFiscalLink("");
-                  setFiscalCopied(false);
-                }}
-              >
+              <Label>Aluno ativo</Label>
+              <Select value={intercycleStudentId} onValueChange={(value) => { setIntercycleStudentId(value); setIntercycleLink(""); }}>
                 <SelectTrigger className="rounded-xl"><SelectValue placeholder="Selecione para gerar o link individual..." /></SelectTrigger>
                 <SelectContent>
-                  {students.filter((student) =>
-                    student.entityType === "student"
-                    && !["active", "awaiting_renewal"].includes(student.status),
-                  ).map((student) => {
-                    const stage = normalizeSalesStage(student);
-                    return (
+                  {students.filter((student) => student.entityType === "student" && ["active", "awaiting_training", "awaiting_renewal"].includes(student.status || ""))
+                    .map((student) => (
                       <SelectItem key={student.id} value={student.id}>
-                        {student.full_name} - {FUNNEL_STAGE_META[stage].label}
+                        <span className="inline-flex min-w-0 items-center gap-1.5">
+                          <span className="truncate">{student.full_name}</span>
+                          <AthleticClubStar studentId={student.id} companyId={effectiveCompanyId} className="shrink-0" />
+                        </span>
                       </SelectItem>
-                    );
-                  })}
+                    ))}
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-1.5">
-              <Label>WhatsApp</Label>
-              <Input value={fiscalPhone} onChange={(event) => setFiscalPhone(event.target.value)} placeholder="(DDD) 9 xxxx-xxxx" inputMode="tel" />
-            </div>
-          </div>
-
-          {fiscalLink && (
-            <div className="flex items-center gap-2 rounded-xl border border-border bg-secondary/35 p-3">
-              <Link2 className="h-4 w-4 shrink-0 text-primary" />
-              <span className="truncate font-mono-data text-xs text-muted-foreground">{fiscalLink}</span>
-            </div>
-          )}
-
-          <div className="flex flex-wrap gap-2">
-            <Button onClick={sendFiscalRegistrationLink} disabled={!fiscalStudentId || creatingLink} className="bg-[#25D366] text-white hover:bg-[#25D366]/90">
-              {creatingLink ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <MessageCircle className="mr-2 h-4 w-4" />}
-              Abrir conversa com cadastro
-            </Button>
-            <Button variant="outline" onClick={copyFiscalRegistrationLink} disabled={!fiscalStudentId || creatingLink}>
-              {creatingLink ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : fiscalCopied ? <Check className="mr-2 h-4 w-4 text-green-600" /> : <Copy className="mr-2 h-4 w-4" />}
-              Copiar link de cadastro
+            <Button disabled={!intercycleStudentId || creatingIntercycleLink} variant="outline" className="self-end" onClick={() => void createAndCopyIntercycleLink()}>
+              {creatingIntercycleLink ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Copy className="mr-2 h-4 w-4" />}
+              Gerar e copiar link
             </Button>
           </div>
+          {intercycleLink && <p className="break-all rounded-xl border border-border bg-secondary/35 p-3 font-mono-data text-xs text-muted-foreground">{intercycleLink}</p>}
+          {intercycleResponses.length ? <div className="space-y-2">{intercycleResponses.map((response) => <button type="button" key={response.id} onClick={() => navigate(`/${chatRoutePrefix}/students/${response.student_id}`, { state: { tab: "anamnesis" } })} className="flex w-full items-center justify-between gap-3 rounded-lg border border-border px-3 py-2 text-left text-sm hover:bg-secondary/50"><span className="inline-flex min-w-0 items-center gap-1.5"><span className="truncate">{response.students?.full_name || "Aluno"}</span><AthleticClubStar studentId={response.student_id} companyId={effectiveCompanyId} className="shrink-0" /></span><span className="shrink-0 text-xs text-muted-foreground">{response.pain_present ? `Dor EVA ${response.pain_eva ?? "—"}` : response.prescription_evaluation}</span></button>)}</div> : <p className="text-sm text-muted-foreground">Sem respostas interciclos nesta empresa.</p>}
         </CardContent>
       </Card>
 
-      <section className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="font-display text-2xl text-foreground">Esteira de fechamento</h2>
+      {(
+        <Card className="rounded-2xl border-border bg-card">
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base">Cadastro fiscal, escolha do plano e pagamento</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
             <p className="text-sm text-muted-foreground">
-              Os cartoes mostram a etapa atual, a ultima acao registrada e o proximo movimento.
+              Esta é a segunda etapa. Use depois do pré-cadastro e do primeiro contato para coletar os dados do Asaas, liberar os planos e seguir para o pagamento.
             </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Button
-              variant={activeStage === "all" ? "default" : "outline"}
-              size="sm"
-              onClick={() => setActiveStage("all")}
-            >
-              Todos
-            </Button>
-            {FUNNEL_STAGE_ORDER.filter((stage) => stage !== "lost").map((stage) => (
-              <Button
-                key={stage}
-                variant={activeStage === stage ? "default" : "outline"}
-                size="sm"
-                onClick={() => setActiveStage(stage)}
-              >
-                {FUNNEL_STAGE_META[stage].shortLabel}
-              </Button>
-            ))}
-          </div>
-        </div>
 
-        <div className="grid gap-2 rounded-2xl border border-border bg-card p-3 md:grid-cols-2">
-          <div className="space-y-1">
-            <Label className="text-xs text-muted-foreground">Faixa de investimento</Label>
-            <Select value={budgetFilter} onValueChange={setBudgetFilter}>
-              <SelectTrigger className="rounded-xl"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">Todas as faixas</SelectItem>
-                <SelectItem value="400_500">R$ 400-500 primeiro</SelectItem>
-                <SelectItem value="300_400">R$ 300-400</SelectItem>
-                <SelectItem value="200_300">R$ 200-300</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-          <div className="space-y-1">
-            <Label className="text-xs text-muted-foreground">Tempo de espera</Label>
-            <Select value={waitFilter} onValueChange={setWaitFilter}>
-              <SelectTrigger className="rounded-xl"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">Qualquer tempo</SelectItem>
-                {Object.entries(WAIT_FILTERS).map(([value, item]) => (
-                  <SelectItem key={value} value={value}>{item.label}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-        </div>
-
-        {loadError && (
-          <div className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-sm text-destructive">
-            {loadError}
-          </div>
-        )}
-
-        {loading ? (
-          <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card p-8 text-sm text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            Carregando esteira
-          </div>
-        ) : (
-          <div className="grid gap-3 xl:grid-cols-6">
-            {FUNNEL_STAGE_ORDER.filter((stage) => stage !== "lost").map((stage) => {
-              const Icon = stageIcon(stage);
-              const rows = studentsByStage.get(stage) || [];
-              return (
-                <div
-                  key={stage}
-                  className={cn(
-                    "min-h-[220px] rounded-lg border bg-background transition-colors",
-                    dragOverStage === stage ? "border-primary bg-primary/5 ring-2 ring-primary/20" : "border-border",
-                  )}
-                  onDragOver={(event) => {
-                    event.preventDefault();
-                    if (dragOverStage !== stage) setDragOverStage(stage);
-                  }}
-                  onDragLeave={(event) => {
-                    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-                      setDragOverStage(null);
-                    }
-                  }}
-                  onDrop={(event) => {
-                    event.preventDefault();
-                    const id = event.dataTransfer.getData("text/plain") || draggingCardId;
-                    const dragged = stagedStudents.find((item) => cardIdFor(item) === id);
-                    if (dragged) void moveCardToStage(dragged, stage);
-                    else setDragOverStage(null);
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label>Pessoa</Label>
+                <Select
+                  value={fiscalStudentId}
+                  onValueChange={(id) => {
+                    const selected = students.find((student) => student.entityType === "student" && student.id === id);
+                    setFiscalStudentId(id);
+                    setFiscalPhone(selected?.whatsapp || selected?.phone || "");
+                    setFiscalLink("");
+                    setFiscalCopied(false);
                   }}
                 >
-                  <div className={cn("border-b px-3 py-3", stageTone(stage))}>
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <Icon className="h-4 w-4 shrink-0" />
-                          <h3 className="truncate text-sm font-semibold text-foreground">{FUNNEL_STAGE_META[stage].label}</h3>
-                        </div>
-                        <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{FUNNEL_STAGE_META[stage].description}</p>
-                      </div>
-                      <span className="rounded-full bg-background/80 px-2 py-0.5 font-mono-data text-xs text-foreground">
-                        {rows.length}
-                      </span>
-                    </div>
-                  </div>
+                  <SelectTrigger className="rounded-xl"><SelectValue placeholder="Selecione para gerar o link individual..." /></SelectTrigger>
+                  <SelectContent>
+                    {students.filter((student) =>
+                      student.entityType === "student"
+                      && !["active", "awaiting_renewal"].includes(student.status),
+                    ).map((student) => {
+                      const stage = normalizeSalesStage(student);
+                      return (
+                        <SelectItem key={student.id} value={student.id}>
+                          {student.full_name} - {FUNNEL_STAGE_META[stage].label}
+                        </SelectItem>
+                      );
+                    })}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <Label>WhatsApp</Label>
+                <Input value={fiscalPhone} onChange={(event) => setFiscalPhone(event.target.value)} placeholder="(DDD) 9 xxxx-xxxx" inputMode="tel" />
+              </div>
+            </div>
 
-                  <div className="max-h-[560px] space-y-2 overflow-auto p-2">
-                    {rows.length === 0 ? (
-                      <p className="rounded-md border border-dashed border-border p-3 text-center text-xs text-muted-foreground">
-                        {dragOverStage === stage ? "Solte aqui para mover." : "Sem pessoas aqui."}
-                      </p>
-                    ) : rows.map((student) => (
-                      <div
-                        key={cardIdFor(student)}
-                        draggable
-                        className={cn(
-                          "w-full cursor-grab rounded-lg border border-border bg-card p-3 text-left transition hover:border-primary/45 hover:bg-primary/5 active:cursor-grabbing",
-                          draggingCardId === cardIdFor(student) && "opacity-50 ring-2 ring-primary/20",
-                          movingCardId === cardIdFor(student) && "pointer-events-none opacity-60",
-                        )}
-                        onDragStart={(event) => {
-                          const target = event.target as HTMLElement;
-                          if (target.closest("button, input, [role='combobox'], [role='option']")) {
-                            event.preventDefault();
-                            return;
-                          }
-                          const cardId = cardIdFor(student);
-                          setDraggingCardId(cardId);
-                          event.dataTransfer.effectAllowed = "move";
-                          event.dataTransfer.setData("text/plain", cardId);
-                        }}
-                        onDragEnd={() => {
-                          setDraggingCardId(null);
-                          setDragOverStage(null);
-                        }}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <p className="truncate text-sm font-semibold text-foreground">{student.full_name}</p>
-                            <p className="mt-0.5 text-xs text-muted-foreground">Entrou {relativeDate(student.created_at)}</p>
-                          </div>
-                          <Badge variant="outline" className={cn("shrink-0 border", stageTone(student.stage))}>
-                            {FUNNEL_STAGE_META[student.stage].shortLabel}
-                          </Badge>
-                        </div>
+            {fiscalLink && (
+              <div className="flex items-center gap-2 rounded-xl border border-border bg-secondary/35 p-3">
+                <Link2 className="h-4 w-4 shrink-0 text-primary" />
+                <span className="truncate font-mono-data text-xs text-muted-foreground">{fiscalLink}</span>
+              </div>
+            )}
 
-                        <Progress value={student.progress} className="mt-3 h-1.5" />
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={sendFiscalRegistrationLink} disabled={!fiscalStudentId || creatingLink} className="bg-[#25D366] text-white hover:bg-[#25D366]/90">
+                {creatingLink ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <MessageCircle className="mr-2 h-4 w-4" />}
+                Abrir conversa com cadastro
+              </Button>
+              <Button variant="outline" onClick={copyFiscalRegistrationLink} disabled={!fiscalStudentId || creatingLink}>
+                {creatingLink ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : fiscalCopied ? <Check className="mr-2 h-4 w-4 text-green-600" /> : <Copy className="mr-2 h-4 w-4" />}
+                Copiar link de cadastro
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
-                        {student.entityType === "lead" ? (
-                          <div className="mt-3 grid gap-1.5 text-[11px] text-muted-foreground">
-                            <div className="flex justify-between gap-2">
-                              <span>Investimento</span>
-                              <span className="font-mono-data">{BUDGET_LABELS[student.budget_range || ""] || "não informado"}</span>
-                            </div>
-                            <div className="flex justify-between gap-2">
-                              <span>Melhor contato</span>
-                              <span className="font-mono-data">{CONTACT_PERIOD_LABELS[student.preferred_contact_period || ""] || "não informado"}</span>
-                            </div>
-                            <div className="flex justify-between gap-2">
-                              <span>Espera</span>
-                              <span className="font-mono-data">{waitLabel(student)}</span>
-                            </div>
-                            {student.stage === "contacted" && (
-                              <div className="space-y-1 pt-1">
-                                <span>Classificação</span>
-                                <Select
-                                  value={student.contact_outcome || "in_conversation"}
-                                  onValueChange={async (outcome) => {
-                                    const { error } = await supabase.functions.invoke("public-registration", {
-                                      body: { action: "mark-lead-contacted", leadId: student.leadId || student.id, outcome },
-                                    });
-                                    if (error) toast.error("Não foi possível atualizar a classificação.");
-                                    else await loadPipeline();
-                                  }}
-                                >
-                                  <SelectTrigger className="h-8 rounded-lg text-xs"><SelectValue /></SelectTrigger>
-                                  <SelectContent>
-                                    <SelectItem value="in_conversation">Em conversa</SelectItem>
-                                    <SelectItem value="no_response">Sem resposta</SelectItem>
-                                    <SelectItem value="follow_up">Retornar depois</SelectItem>
-                                    <SelectItem value="qualified">Qualificado</SelectItem>
-                                    <SelectItem value="not_fit">Sem perfil</SelectItem>
-                                  </SelectContent>
-                                </Select>
-                              </div>
-                            )}
-                          </div>
-                        ) : <div className="mt-3 grid gap-1.5 text-[11px] text-muted-foreground">
-                          <div className="flex justify-between gap-2">
-                            <span>Fiscal</span>
-                            <span className="font-mono-data">{student.fiscal_completed_at ? "ok" : "pendente"}</span>
-                          </div>
-                          <div className="flex justify-between gap-2">
-                            <span>Pagamento</span>
-                            <span className="font-mono-data">{student.activated_at ? "confirmado" : student.payment_link_sent_at ? "link enviado" : "pendente"}</span>
-                          </div>
-                          <div className="flex justify-between gap-2">
-                            <span>Anamnese</span>
-                            <span className="font-mono-data">{student.hasAnamnesis ? "ok" : "pendente"}</span>
-                          </div>
-                          <div className="flex justify-between gap-2">
-                            <span>Avaliacao</span>
-                            <span className="font-mono-data">{student.hasAssessment ? "ok" : student.assessment_due_at ? `ate ${format(new Date(`${student.assessment_due_at}T00:00:00`), "dd/MM")}` : "pendente"}</span>
-                          </div>
-                        </div>}
+      {(
+        <Card className="rounded-2xl border-border bg-card">
+          <CardHeader className="pb-3">
+            <CardTitle className="flex items-center gap-2 text-base"><CreditCard className="h-4 w-4 text-primary" /> Link de renovação</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <p className="text-sm text-muted-foreground">Use este link para quem já tem matrícula. Ele abre somente a escolha do plano e o pagamento, sem repetir o cadastro fiscal.</p>
+            <div className="grid gap-3 sm:grid-cols-[1fr_auto]">
+              <Select value={renewalStudentId} onValueChange={(value) => { setRenewalStudentId(value); setRenewalLink(""); }}>
+                <SelectTrigger className="rounded-xl"><SelectValue placeholder="Selecione um aluno ativo ou em renovação..." /></SelectTrigger>
+                <SelectContent>
+                  {students.filter((student) => student.entityType === "student" && ["active", "awaiting_renewal"].includes(student.status || "")).map((student) => (
+                    <SelectItem key={student.id} value={student.id}>
+                      <span className="inline-flex min-w-0 items-center gap-1.5"><span className="truncate">{student.full_name}</span><AthleticClubStar studentId={student.id} companyId={effectiveCompanyId} className="shrink-0" /></span>
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Button variant="outline" disabled={!renewalStudentId || renewalLoading} onClick={() => void createRenewalLink().catch((error) => toast.error(error instanceof Error ? error.message : "Não foi possível criar o link de renovação."))}>
+                {renewalLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Copy className="mr-2 h-4 w-4" />}Criar e copiar
+              </Button>
+            </div>
+            {renewalLink && <p className="break-all rounded-xl border border-border bg-secondary/35 p-3 font-mono-data text-xs text-muted-foreground">{renewalLink}</p>}
+            <Button variant="outline" disabled={!renewalStudentId || renewalLoading || !effectiveCompanyId} onClick={()=>void (async()=>{const student=students.find(item=>item.id===renewalStudentId && item.entityType==="student");if(!student || !effectiveCompanyId)return;const link=renewalLink || await createRenewalLink();await openStudentChat({navigate,routePrefix:chatRoutePrefix,studentId:student.id,phone:waDigits(student.whatsapp || student.phone),companyId:effectiveCompanyId,messageEvent:student.status==="awaiting_renewal"?"renewal_overdue":"renewal_due",messageValues:{nome:student.full_name,primeiro_nome:firstName(student.full_name),link},message:`Oi, ${firstName(student.full_name)}! Renove seu plano: ${link}`});})().catch(cause=>toast.error(cause instanceof Error?cause.message:"Não foi possível preparar a renovação."))}><MessageCircle className="mr-2 h-4 w-4"/>Abrir com roteiro de renovação</Button>
+          </CardContent>
+        </Card>
+      )}
 
-                        {student.latestEvent && (
-                          <div className={cn(
-                            "mt-3 rounded-md border px-2 py-1.5 text-[11px]",
-                            student.latestEvent.status === "failed"
-                              ? "border-destructive/25 bg-destructive/5 text-destructive"
-                              : "border-border bg-secondary/35 text-muted-foreground",
-                          )}>
-                            <p className="font-medium text-foreground">
-                              Ultimo evento: {student.latestEvent.event_type.replace(/_/g, " ")}
-                            </p>
-                            <p>{student.latestEvent.status} - {formatDate(student.latestEvent.processed_at || student.latestEvent.created_at)}</p>
-                            {student.latestEvent.error && <p className="line-clamp-2">{student.latestEvent.error}</p>}
-                          </div>
-                        )}
-
-                        <div className="mt-3 space-y-2">
-                          <span className="line-clamp-2 block text-xs font-medium text-foreground">{student.nextAction}</span>
-                          <div className="grid grid-cols-1 gap-1.5">
-                            {(student.entityType === "lead" || student.hasAnamnesis) && (
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                className="h-8 w-full justify-start px-2 text-xs"
-                                onClick={(event) => {
-                                  event.preventDefault();
-                                  event.stopPropagation();
-                                  void openPreRegistration(student);
-                                }}
-                              >
-                                <Eye className="mr-1 h-3.5 w-3.5" />
-                                Ver pré-cadastro
-                              </Button>
-                            )}
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              className="h-8 w-full px-2 text-xs"
-                              onClick={(event) => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                void openChatWithStudent(student);
-                              }}
-                            >
-                              <MessageCircle className="mr-1 h-3.5 w-3.5" />
-                              Abrir conversa
-                            </Button>
-                            {student.entityType === "student" && (
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                className="h-8 w-full px-2 text-xs"
-                                onClick={(event) => {
-                                  event.preventDefault();
-                                  event.stopPropagation();
-                                  navigate(`/${chatRoutePrefix}/students/${student.id}`);
-                                }}
-                              >
-                                Abrir perfil
-                              </Button>
-                            )}
-                            <Button
-                              size="sm"
-                              variant="default"
-                              className="h-8 w-full px-2 text-xs"
-                              onClick={(event) => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                void handleStageAction(student);
-                              }}
-                            >
-                              {student.entityType === "lead" && student.stage === "fiscal_registration_pending"
-                                ? "Preparar cadastro fiscal"
-                                : stageActionLabel(student.stage)}
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              className="h-8 w-full px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
-                              onClick={(event) => {
-                                event.preventDefault();
-                                event.stopPropagation();
-                                void removeFromPipeline(student);
-                              }}
-                            >
-                              <Trash2 className="mr-1 h-3.5 w-3.5" />
-                              {student.entityType === "lead" ? "Excluir pré-cadastro" : "Arquivar perfil"}
-                            </Button>
-                          </div>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
+      {(
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-2xl text-foreground">Esteira de fechamento</h2>
+              <p className="text-sm text-muted-foreground">
+                Os cartoes mostram a etapa atual, a ultima acao registrada e o proximo movimento.
+              </p>
+            </div>
+            <div className="hidden flex-wrap items-center gap-1.5 md:flex">
+              <Button
+                variant={activeStage === "all" ? "default" : "outline"}
+                size="sm"
+                onClick={() => setActiveStage("all")}
+              >
+                Todos ({stageFilteredStudents.length})
+              </Button>
+              {configuredStages.map((stage) => (
+                <Button
+                  key={stage}
+                  variant={activeStage === stage ? "default" : "outline"}
+                  size="sm"
+                  onClick={() => setActiveStage(stage)}
+                >
+                  {FUNNEL_STAGE_META[stage].shortLabel} ({stageCounts.get(stage) || 0})
+                </Button>
+              ))}
+            </div>
           </div>
-        )}
-      </section>
 
-      <div className="rounded-lg border border-border bg-secondary/30 p-3">
-        <div className="flex items-start gap-2">
-          <UserRoundCheck className="mt-0.5 h-4 w-4 text-primary" />
-          <div>
-            <p className="text-sm font-medium text-foreground">Regra operacional</p>
-            <p className="text-xs text-muted-foreground">
-              O aluno so entra como ativo depois do pagamento Asaas. Antes disso, a esteira mostra se falta cadastro fiscal, checkout, Pix ou avaliacao.
-            </p>
+          <div className="grid gap-2 rounded-2xl border border-border bg-card p-3 md:grid-cols-2">
+            <div className="space-y-1">
+              <Label className="text-xs text-muted-foreground">Faixa de investimento</Label>
+              <Select value={budgetFilter} onValueChange={setBudgetFilter}>
+                <SelectTrigger className="rounded-xl"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Todas as faixas</SelectItem>
+                  <SelectItem value="400_500">R$ 400-500 primeiro</SelectItem>
+                  <SelectItem value="300_400">R$ 300-400</SelectItem>
+                  <SelectItem value="200_300">R$ 200-300</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label className="text-xs text-muted-foreground">Tempo de espera</Label>
+              <Select value={waitFilter} onValueChange={setWaitFilter}>
+                <SelectTrigger className="rounded-xl"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">Qualquer tempo</SelectItem>
+                  {Object.entries(WAIT_FILTERS).map(([value, item]) => (
+                    <SelectItem key={value} value={value}>{item.label}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          {loadError && (
+            <div role="alert" className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-sm text-destructive">
+              {loadError}
+            </div>
+          )}
+
+          {loading ? (
+            <div className="flex items-center justify-center gap-2 rounded-lg border border-border bg-card p-8 text-sm text-muted-foreground">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Carregando esteira
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="md:hidden">
+                <Label className="text-xs text-muted-foreground">Etapa exibida</Label>
+                <Select value={mobileSelectedStage} onValueChange={(value) => {
+                  setMobileStage(value as FunnelStageKey);
+                  setActiveStage("all");
+                }}>
+                  <SelectTrigger className="mt-1 rounded-xl">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {configuredStages.map((stage) => (
+                      <SelectItem key={stage} value={stage}>
+                        {FUNNEL_STAGE_META[stage].label} ({stageCounts.get(stage) || 0})
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="md:hidden">
+                {renderFunnelStageColumn(mobileSelectedStage, "mobile")}
+              </div>
+
+              <div
+                className="hidden max-w-full overflow-x-auto overscroll-x-contain rounded-2xl border border-border bg-card p-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:block"
+                role="region"
+                aria-label="Esteira de fechamento com rolagem horizontal"
+                tabIndex={0}
+              >
+                <div className={cn(
+                  "flex min-w-full gap-3",
+                  activeStage === "all" ? "w-max" : "w-full",
+                )}>
+                  {desktopStages.map((stage) => renderFunnelStageColumn(stage, "desktop"))}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {(
+        <div className="rounded-lg border border-border bg-secondary/30 p-3">
+          <div className="flex items-start gap-2">
+            <UserRoundCheck className="mt-0.5 h-4 w-4 text-primary" />
+            <div>
+              <p className="text-sm font-medium text-foreground">Regra operacional</p>
+              <p className="text-xs text-muted-foreground">
+                O aluno so entra como ativo depois do pagamento Asaas. Antes disso, a esteira mostra se falta cadastro fiscal, checkout, Pix ou avaliacao.
+              </p>
+            </div>
           </div>
         </div>
-      </div>
+      )}
 
       <Dialog open={Boolean(selectedLead)} onOpenChange={(open) => !open && setSelectedLead(null)}>
         <DialogContent className="max-h-[90vh] max-w-3xl overflow-y-auto rounded-3xl border-border bg-card">
           {selectedLead && (() => {
             const summary = leadSummaryRows(selectedLead);
             const answers = leadAnswerEntries(selectedLead);
-            const firstContactMessage = buildLeadFirstContactMessage(selectedLead, currentTrainerName);
+            const firstContactMessage = firstContactPreview;
             return (
               <>
                 <DialogHeader className="pr-6">
@@ -1513,6 +1818,7 @@ export default function RegistrationManager() {
                         variant="outline"
                         size="sm"
                         className="rounded-full"
+                        disabled={!firstContactMessage}
                         onClick={async () => {
                           await navigator.clipboard?.writeText(firstContactMessage);
                           toast.success("Roteiro copiado.");
@@ -1523,7 +1829,7 @@ export default function RegistrationManager() {
                       </Button>
                     </div>
                     <div className="mt-3 whitespace-pre-wrap rounded-2xl border border-border bg-secondary/30 p-3 text-sm leading-relaxed text-foreground">
-                      {firstContactMessage}
+                      {firstContactPreviewError || firstContactMessage || "Carregando roteiro..."}
                     </div>
                   </div>
 
@@ -1551,10 +1857,10 @@ export default function RegistrationManager() {
                     </Button>
                     <Button
                       type="button"
+                      disabled={!firstContactMessage}
                       onClick={() => {
-                        const message = firstContactMessage;
                         setSelectedLead(null);
-                        void openChatWithStudent(selectedLead, message);
+                        void openChatWithStudent(selectedLead, buildLeadFirstContactMessage(selectedLead, currentTrainerName), "first_contact");
                       }}
                     >
                       <MessageCircle className="mr-2 h-4 w-4" />
@@ -1568,6 +1874,13 @@ export default function RegistrationManager() {
         </DialogContent>
       </Dialog>
 
+      {leadFiscalConfirmation && leadFiscalConfirmation.scope === conversionScope.current.generation && <LeadFiscalConfirmation
+        key={`${conversionScopeKey}:${leadFiscalConfirmation.student.id}`}
+        name={leadFiscalConfirmation.student.full_name}
+        phone={leadFiscalConfirmation.student.phone}
+        onClose={() => setLeadFiscalConfirmation(null)}
+        onConfirm={(confirmation, isCurrent) => prepareFiscalForLead(leadFiscalConfirmation.student, confirmation, isCurrent)}
+      />}
       <Dialog open={Boolean(preparedFiscal)} onOpenChange={(open) => !open && setPreparedFiscal(null)}>
         <DialogContent className="max-w-xl rounded-3xl border-border bg-card">
           {preparedFiscal && (
@@ -1575,7 +1888,7 @@ export default function RegistrationManager() {
               <DialogHeader>
                 <DialogTitle className="font-display text-2xl text-primary">Cadastro fiscal preparado</DialogTitle>
                 <DialogDescription>
-                  Nada foi enviado. Copie a mensagem ou abra a conversa e decida quando enviar.
+                  Nada foi enviado. Copie o resumo em texto ou abra a conversa para revisar todas as mensagens e arquivos.
                 </DialogDescription>
               </DialogHeader>
 
@@ -1593,11 +1906,11 @@ export default function RegistrationManager() {
                     variant="outline"
                     onClick={async () => {
                       await navigator.clipboard?.writeText(preparedFiscal.message);
-                      toast.success("Mensagem copiada. Nada foi enviado.");
+                      toast.success("Resumo em texto copiado. Os arquivos continuam no rascunho. Nada foi enviado.");
                     }}
                   >
                     <Copy className="mr-2 h-4 w-4" />
-                    Copiar mensagem
+                    Copiar resumo em texto
                   </Button>
                   <Button
                     type="button"
@@ -1611,6 +1924,8 @@ export default function RegistrationManager() {
                         phone: current.phone,
                         contactName: current.fullName,
                         message: "",
+                        companyId: current.eventDraft.companyId,
+                        eventDraft: current.eventDraft,
                         onNoChat: () => toast.error("Informe um telefone válido para abrir a conversa interna."),
                       });
                     }}

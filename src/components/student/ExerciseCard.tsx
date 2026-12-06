@@ -12,7 +12,7 @@ import { SET_TYPE_CONFIG, normalizeSetType, type SetType } from "@/lib/setTypes"
 import { exerciseThumb } from "@/lib/exerciseCover";
 import { isGroupingMethod } from "@/lib/workoutMethods";
 import { MethodBadge } from "@/components/workout/MethodBadge";
-import { formatBiweeklyProgressionForDisplay, STUDENT_EFFORT_HELP_TEXT, studentEffortLabel, studentFacingEffortText, type StoredWeeklyExercisePrescription } from "@/lib/weeklyStrengthPeriodization";
+import { STUDENT_EFFORT_HELP_TEXT, studentEffortLabel, studentFacingEffortText, type StoredWeeklyExercisePrescription } from "@/lib/weeklyStrengthPeriodization";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -80,7 +80,6 @@ export function ExerciseCard({
   // Sempre há demonstração: vídeo gravado próprio OU fallback do YouTube pelo nome do exercício.
   const hasVideo = !!(ex.video_path || ex.video_url || ex.exercise_name);
   const cover = exerciseThumb(ex);
-  const biweeklyProgression = formatBiweeklyProgressionForDisplay(ex.weekly_prescription);
   const getLogKey = (s: number) => `${workoutId}-${idx}-${s}`;
 
   // Melhor carga histórica deste exercício (antes de hoje) — base para detectar recorde.
@@ -194,20 +193,9 @@ export function ExerciseCard({
               </div>
             )}
 
-            {biweeklyProgression.length > 0 && (
-              <div className="rounded-lg border border-border bg-card px-3 py-2">
-                <p className="font-mono-data text-[10px] font-semibold uppercase text-muted-foreground">Progressão quinzenal</p>
-                <div className="mt-1 space-y-1">
-                  {biweeklyProgression.map((line) => (
-                    <p key={line} className="font-sans text-[11px] leading-relaxed text-foreground">{line}</p>
-                  ))}
-                </div>
-              </div>
-            )}
-
             <div className="space-y-1">
               {/* Header */}
-              <div className="grid grid-cols-[36px_1fr_1fr_1fr_40px_28px_24px] gap-1 text-[10px] text-muted-foreground font-sans font-medium uppercase tracking-wide px-0.5">
+              <div className="grid grid-cols-[36px_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_40px_28px_24px] gap-1 px-0.5 font-sans text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
                 <span>Série</span>
                 <span>Anterior</span>
                 <span>Kg</span>
@@ -239,7 +227,7 @@ export function ExerciseCard({
 
                 return (
                   <div key={s} className="space-y-1">
-                    <div className={`grid grid-cols-[36px_1fr_1fr_1fr_40px_28px_24px] gap-1 items-center rounded-md px-0.5 py-0.5 ${isCompleted ? 'bg-green-500/5' : ''}`}>
+                    <div className={`grid grid-cols-[36px_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_40px_28px_24px] gap-1 items-center rounded-md px-0.5 py-0.5 ${isCompleted ? 'bg-green-500/5' : ''}`}>
                       {/* Set type badge */}
                       {/* Tipo de série (definido pelo treinador) — só leitura; toque explica o que é */}
                       <button
@@ -277,7 +265,7 @@ export function ExerciseCard({
                       <Input
                         type="number"
                         inputMode="decimal"
-                        className="h-7 text-xs bg-card border-border px-1.5"
+                        className="h-7 min-w-0 border-border bg-card px-1.5 text-xs"
                         placeholder={prevWeight > 0 ? String(prevWeight) : "0"}
                         value={log?.weight ?? ""}
                         onChange={(e) => onUpdateLog(idx, s + 1, "weight", e.target.value === "" ? null : (parseFloat(e.target.value) || 0))}

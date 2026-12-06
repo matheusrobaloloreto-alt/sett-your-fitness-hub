@@ -1,3 +1,5 @@
+import { isSecondaryCardInstallment, matchesLinkedSecondaryInstallment, matchesSecondaryInstallmentOrder, secondaryInstallmentOrderId, uniquePrimaryCardCharge } from "../_shared/asaas-installment-webhook.ts";
+import { asaasPaymentStatus } from "../_shared/asaas-payment-status.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import {
   asaasApiUrl,
@@ -6,11 +8,8 @@ import {
 } from "../_shared/asaas-environment.ts";
 import { businessDateYmd } from "../_shared/business-date.ts";
 import {
-  addBusinessDays,
-  buildAssessmentOnboardingMessage,
   claimFunnelEvent,
   completeFunnelEvent,
-  isoDate,
   sendFunnelWhatsAppMessage,
 } from "../_shared/sales-funnel.ts";
 
@@ -42,6 +41,65 @@ function requireAsaasApiConfig(): AsaasApiConfig {
   }
 }
 
+async function completeEvent(eventId: string) {
+  const { error } = await supabaseAdmin.from("integration_webhook_events").update({
+    status: "completed",
+    processed_at: new Date().toISOString(),
+  }).eq("provider", "asaas").eq("event_id", eventId);
+  if (error) throw new Error(`Falha ao concluir evento Asaas: ${error.message}`);
+}
+
+async function reconcileSecondaryInstallment(remote: any, status: string, config: AsaasApiConfig) {
+  const { data: local, error: readError } = await supabaseAdmin.from("payments")
+    .select("id, company_id, student_id, asaas_customer_id, asaas_payment_id")
+    .eq("asaas_payment_id", remote.id).maybeSingle();
+  if (readError) throw new Error(`Falha ao consultar parcela local: ${readError.message}`);
+
+  const orderId = secondaryInstallmentOrderId(remote);
+  if (orderId) {
+    const { data: order, error } = await supabaseAdmin.from("payments")
+      .select("id, company_id, student_id, asaas_customer_id, asaas_payment_id, billing_type, installment_count")
+      .eq("id", orderId).maybeSingle();
+    if (error) throw new Error(`Falha ao localizar pedido da parcela: ${error.message}`);
+    if (!order || order.asaas_payment_id === remote.id) {
+      throw new HttpError(409, "Parcela Asaas sem pedido local vinculado.");
+    }
+    const path = order.asaas_payment_id
+      ? `/payments/${encodeURIComponent(order.asaas_payment_id)}`
+      : `/payments?externalReference=${encodeURIComponent(remote.externalReference)}&limit=100`;
+    const response = await fetch(asaasApiUrl(config, path), {
+      headers: { "User-Agent": "SETT-BNApp/1.0 (Supabase Edge; Asaas webhook)", access_token: ASAAS_API_KEY },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) throw new HttpError(502, "Não foi possível verificar a primeira parcela no Asaas.");
+    const body = await response.json();
+    // The Asaas response can reach the webhook before the checkout persists
+    // its provider ID. Verify the unique first charge without changing the order.
+    const primary = order.asaas_payment_id ? body : Array.isArray(body?.data)
+      ? uniquePrimaryCardCharge(body.data, remote.externalReference, order.asaas_customer_id, order.installment_count ?? 0)
+      : null;
+    if (!primary || !matchesSecondaryInstallmentOrder(remote, order, primary) ||
+      (local && (local.company_id !== order.company_id || local.student_id !== order.student_id))) {
+      throw new HttpError(409, "Parcela Asaas não pertence ao pedido local informado.");
+    }
+    // Finance projects the provider group even if only its first charge has a
+    // local row. A secondary charge never grants or revokes an enrollment.
+    if (!local) return;
+  }
+  // Preserve financial updates for verified legacy rows imported by Asaas ID
+  // when the provider did not carry a SETT checkout reference.
+  if (!local || !matchesLinkedSecondaryInstallment(remote, local)) {
+    throw new HttpError(409, "Parcela sem vínculo local verificável.");
+  }
+  const { data: saved, error: updateError } = await supabaseAdmin.from("payments").update({ status })
+    .eq("id", local.id).eq("company_id", local.company_id).eq("student_id", local.student_id)
+    .eq("asaas_payment_id", local.asaas_payment_id).eq("asaas_customer_id", local.asaas_customer_id)
+    .select("id").maybeSingle();
+  if (updateError || saved?.id !== local.id) {
+    throw new Error("Parcela local mudou durante a atualização; reprocessamento necessário.");
+  }
+}
+
 async function claimEvent(eventId: string, eventType: string) {
   const { error } = await supabaseAdmin.from("integration_webhook_events").insert({
     provider: "asaas",
@@ -52,22 +110,37 @@ async function claimEvent(eventId: string, eventType: string) {
   if (!error) return "claimed" as const;
   if (error.code !== "23505") throw new Error(`Falha ao registrar evento Asaas: ${error.message}`);
 
-  const { data: existing } = await supabaseAdmin.from("integration_webhook_events")
-    .select("status")
-    .eq("provider", "asaas")
-    .eq("event_id", eventId)
-    .maybeSingle();
+  const readEvent = async () => {
+    const { data, error } = await supabaseAdmin.from("integration_webhook_events")
+      .select("status, received_at")
+      .eq("provider", "asaas")
+      .eq("event_id", eventId)
+      .maybeSingle();
+    if (error) throw new Error(`Falha ao consultar evento Asaas: ${error.message}`);
+    return data;
+  };
+  const existing = await readEvent();
   if (existing?.status === "completed") return "completed" as const;
   if (existing?.status !== "failed") return "processing" as const;
 
-  const { error: retryError } = await supabaseAdmin.from("integration_webhook_events").update({
+  // Advance the generation even when retries share a clock tick.
+  const receivedAt = new Date(Math.max(Date.now(), Date.parse(existing.received_at) + 1)).toISOString();
+  const { data: reopened, error: retryError } = await supabaseAdmin.from("integration_webhook_events").update({
     status: "processing",
     error: null,
-    received_at: new Date().toISOString(),
+    received_at: receivedAt,
     processed_at: null,
-  }).eq("provider", "asaas").eq("event_id", eventId);
+  }).eq("provider", "asaas")
+    .eq("event_id", eventId)
+    .eq("status", "failed")
+    .eq("received_at", existing.received_at)
+    .select("event_id")
+    .maybeSingle();
   if (retryError) throw new Error(`Falha ao reabrir evento Asaas: ${retryError.message}`);
-  return "claimed" as const;
+  if (reopened?.event_id === eventId) return "claimed" as const;
+
+  const current = await readEvent();
+  return current?.status === "completed" ? "completed" as const : "processing" as const;
 }
 
 async function createInvoice(asaasPaymentId: string, asaasConfig: AsaasApiConfig) {
@@ -77,6 +150,7 @@ async function createInvoice(asaasPaymentId: string, asaasConfig: AsaasApiConfig
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        "User-Agent": "SETT-BNApp/1.0 (Supabase Edge; Asaas webhook)",
         access_token: ASAAS_API_KEY,
       },
       body: JSON.stringify({
@@ -163,14 +237,18 @@ Deno.serve(async (req) => {
       asaasConfig,
       `/payments/${encodeURIComponent(asaasPaymentId)}`,
     ), {
-      headers: { access_token: ASAAS_API_KEY },
+      headers: {
+        "User-Agent": "SETT-BNApp/1.0 (Supabase Edge; Asaas webhook)",
+        access_token: ASAAS_API_KEY,
+      },
     });
     if (!remotePaymentResponse.ok) {
       throw new HttpError(502, `Falha ao confirmar pagamento no Asaas (HTTP ${remotePaymentResponse.status})`);
     }
     const remotePayment = await remotePaymentResponse.json();
     if (remotePayment?.id !== asaasPaymentId) throw new HttpError(400, "Pagamento Asaas divergente");
-    const newStatus = remotePayment.status;
+    const newStatus = asaasPaymentStatus(remotePayment);
+    if (!newStatus) throw new HttpError(502, "Pagamento Asaas sem status.");
     const eventId = String(event.id || `${eventType}:${asaasPaymentId}:${newStatus}`);
     const eventClaim = await claimEvent(eventId, String(eventType || "payment"));
     if (eventClaim === "completed") {
@@ -186,6 +264,14 @@ Deno.serve(async (req) => {
     }
     claimedEventId = eventId;
     console.log("Asaas webhook", JSON.stringify({ eventType, asaasPaymentId, newStatus }));
+
+    if (isSecondaryCardInstallment(remotePayment)) {
+      await reconcileSecondaryInstallment(remotePayment, newStatus, asaasConfig);
+      await completeEvent(eventId);
+      return new Response(JSON.stringify({ received: true, secondaryInstallment: true }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
 
     // Update payment status in our database
     const { data: localPayment, error: paymentError } = await supabaseAdmin
@@ -203,14 +289,12 @@ Deno.serve(async (req) => {
     const studentId = localPayment.student_id;
     const companyId = localPayment.company_id;
     const planId = localPayment.plan_id;
-    if (!companyId || !planId) {
-      throw new Error("Pagamento sem empresa ou plano imutável; ciclo de ativação bloqueado.");
-    }
+    if (!companyId) throw new Error("Pagamento sem empresa.");
     const isConfirmed = ["RECEIVED", "CONFIRMED", "RECEIVED_IN_CASH"].includes(newStatus);
 
     // Handle status transitions
     if (isConfirmed) {
-      const dueDate = addBusinessDays(new Date(), 5);
+      if (!planId) throw new Error("Pagamento sem plano imutável; ciclo de ativação bloqueado.");
       const { data: lifecycleRows, error: lifecycleError } = await supabaseAdmin.rpc(
         "apply_paid_payment_lifecycle",
         {
@@ -219,7 +303,7 @@ Deno.serve(async (req) => {
           _plan_id: planId,
           _asaas_payment_id: asaasPaymentId,
           _business_date: businessDateYmd(),
-          _assessment_due_date: isoDate(dueDate),
+          _assessment_due_date: null,
         },
       );
       if (lifecycleError) throw new Error(`Falha ao aplicar lifecycle do pagamento: ${lifecycleError.message}`);
@@ -260,7 +344,6 @@ Deno.serve(async (req) => {
           .eq("student_id", studentId)
           .limit(1)
           .maybeSingle();
-        const formattedDueDate = new Intl.DateTimeFormat("pt-BR", { timeZone: "UTC" }).format(dueDate);
         const result = await sendFunnelWhatsAppMessage({
           admin: supabaseAdmin,
           studentId,
@@ -268,17 +351,11 @@ Deno.serve(async (req) => {
           fullName: previousStudent.full_name,
           phone: previousStudent.whatsapp || previousStudent.phone,
           countryCode: previousStudent.country_code,
-          text: buildAssessmentOnboardingMessage({
-            fullName: previousStudent.full_name,
-            dueDate: formattedDueDate,
-            hasAnamnesis: !!anamnesis,
-          }),
           eventType: "assessment_instructions_sent",
           eventKey: `assessment_instructions:${asaasPaymentId}`,
           payload: {
             payment_id: asaasPaymentId,
             enrollment_id: enrollmentId,
-            assessment_due_at: isoDate(dueDate),
             has_anamnesis: !!anamnesis,
           },
         });
@@ -298,41 +375,16 @@ Deno.serve(async (req) => {
         );
         claimedFunnelEvent = null;
       }
-    } else if (newStatus === "OVERDUE") {
-      await supabaseAdmin
-        .from("enrollments")
-        .update({ payment_status: "overdue" })
-        .eq("student_id", studentId)
-        .eq("company_id", companyId)
-        .eq("status", "active");
-
-      console.log(`Student ${studentId} payment overdue`);
-    } else if (
-      newStatus === "REFUNDED" ||
-      newStatus === "DELETED" ||
-      newStatus === "REFUND_REQUESTED"
-    ) {
-      await supabaseAdmin
-        .from("students")
-        .update({ status: "pending" })
-        .eq("id", studentId)
-        .eq("company_id", companyId);
-
-      await supabaseAdmin
-        .from("enrollments")
-        .update({ payment_status: "refunded" })
-        .eq("student_id", studentId)
-        .eq("company_id", companyId)
-        .eq("status", "active");
-
-      console.log(`Student ${studentId} deactivated after refund/delete`);
+    } else if (newStatus === "OVERDUE" || newStatus === "REFUNDED") {
+      const { error } = await supabaseAdmin.rpc("apply_asaas_payment_reversal", {
+        _asaas_payment_id: asaasPaymentId,
+        _company_id: companyId,
+        _expected_status: newStatus,
+      });
+      if (error) throw new Error(`Falha ao atualizar a matrícula da cobrança: ${error.message}`);
     }
 
-    const { error: completionError } = await supabaseAdmin.from("integration_webhook_events").update({
-      status: "completed",
-      processed_at: new Date().toISOString(),
-    }).eq("provider", "asaas").eq("event_id", eventId);
-    if (completionError) throw new Error(`Falha ao concluir evento Asaas: ${completionError.message}`);
+    await completeEvent(eventId);
 
     return new Response(JSON.stringify({ received: true }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },

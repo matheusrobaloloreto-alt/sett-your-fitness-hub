@@ -3,15 +3,21 @@ import {
   daysUntilCycleEnd,
   collapseOverlappingCyclesForDisplay,
   isCycleCurrent,
+  isPrescriptionHistoryBeforeTarget,
   longitudinalPhase,
   scheduleSpanWeeks,
   selectCurrentCyclePerEnrollment,
+  selectDefaultPrescriptionScheduleCycle,
   selectPreferredVisibleCycle,
   selectPrescriptionEnrollment,
   selectPrescriptionTargets,
+  selectPreviousPrescriptionCycle,
   selectSequentialScheduleCycles,
   selectCurrentPlanCycleWindow,
   selectCyclesForProgramHistory,
+  selectStudentWorkoutCycleWindow,
+  hasActivePrescriptionContent,
+  isPrescriptionClearedCycle,
   isSupersededCycle,
   type PrescriptionScheduleCycle,
 } from "./prescriptionSchedule";
@@ -25,6 +31,18 @@ const cycle = (number: number, start: string, end: string, extra: Partial<Prescr
   status: number === 1 ? "active" : "pending",
   ...extra,
 });
+
+const liveStudioCycles = () => [
+  cycle(1, "2026-02-06", "2026-03-19", { status: "completed", has_workouts: false }),
+  cycle(2, "2026-03-20", "2026-04-30", { status: "completed", has_workouts: false }),
+  cycle(3, "2026-05-01", "2026-06-11", { status: "completed", has_workouts: false }),
+  cycle(4, "2026-06-12", "2026-07-23", { status: "completed", has_workouts: false }),
+  cycle(9, "2026-07-23", "2026-09-03", { status: "completed", has_workouts: true }),
+  cycle(5, "2026-07-24", "2026-09-03", { status: "completed", has_workouts: true }),
+  cycle(11, "2026-09-03", "2026-10-29", { status: "active", has_workouts: true }),
+  cycle(10, "2026-10-29", "2026-12-10", { status: "pending", has_workouts: true, has_bundle: true }),
+  cycle(12, "2026-12-10", "2027-01-21", { status: "pending", has_workouts: true }),
+];
 
 describe("prescriptionSchedule", () => {
   const today = new Date(2026, 6, 18);
@@ -102,13 +120,33 @@ describe("prescriptionSchedule", () => {
     expect(selectPreferredVisibleCycle(candidates, today)?.id).toBe("cycle-11");
   });
 
-  it("mantém o último ciclo materializado visível enquanto o ciclo atual ainda está vazio", () => {
+  it("mantém o ciclo atual vazio visível em vez de cair para histórico materializado", () => {
     const candidates = [
       cycle(1, "2026-05-01", "2026-06-11", { status: "completed", has_workouts: true }),
       cycle(2, "2026-06-12", "2026-07-23", { status: "active", has_workouts: false }),
     ];
 
-    expect(selectPreferredVisibleCycle(candidates, today)?.id).toBe("cycle-1");
+    expect(selectPreferredVisibleCycle(candidates, today)?.id).toBe("cycle-2");
+  });
+
+  it("trata ciclo com prescrição removida como vazio e bloqueia fallback histórico", () => {
+    const historical = cycle(1, "2026-05-01", "2026-06-11", { status: "completed", has_workouts: true });
+    const clearedCurrent = cycle(2, "2026-06-12", "2026-07-23", {
+      status: "active",
+      has_workouts: true,
+      has_bundle: true,
+      prescription_cleared_at: "2026-07-18T10:00:00Z",
+      prescription_cleared_event_id: "clear-event-1",
+      prescription_cleared_signature: "signature-v1",
+    });
+
+    expect(isPrescriptionClearedCycle(clearedCurrent)).toBe(true);
+    expect(hasActivePrescriptionContent(clearedCurrent)).toBe(false);
+    expect(selectPreferredVisibleCycle([historical, clearedCurrent], today)?.id).toBe(clearedCurrent.id);
+    expect(selectCurrentCyclePerEnrollment([historical, clearedCurrent], today).map((item) => item.id))
+      .toEqual([clearedCurrent.id]);
+    expect(selectPrescriptionTargets({ cycles: [historical, clearedCurrent], mode: "remaining", today }).map((item) => item.id))
+      .toEqual([clearedCurrent.id]);
   });
 
   it("mantém o Studio na matrícula vigente e não mistura ciclos de matrículas antigas", () => {
@@ -133,6 +171,35 @@ describe("prescriptionSchedule", () => {
     const selected = selectSequentialScheduleCycles(corrupted);
     expect(selected.map((item) => item.cycle_number)).toEqual([1, 2, 3, 6]);
     expect(scheduleSpanWeeks(selected)).toBe(20);
+  });
+
+  it("mantém o ciclo vigente importado/manual mesmo quando o número é maior que ciclos futuros", () => {
+    const selected = selectSequentialScheduleCycles(liveStudioCycles());
+
+    expect(selected.map((item) => item.cycle_number)).toEqual([1, 2, 3, 4, 9, 11, 10, 12]);
+    expect(selectDefaultPrescriptionScheduleCycle(selected, new Date(2026, 8, 3))?.cycle_number).toBe(11);
+    expect(selectDefaultPrescriptionScheduleCycle(selected, new Date(2026, 8, 8))?.cycle_number).toBe(11);
+    expect(selectDefaultPrescriptionScheduleCycle(selected, new Date(2026, 9, 29))?.cycle_number).toBe(11);
+    expect(selectDefaultPrescriptionScheduleCycle(selected, new Date(2026, 9, 30))?.cycle_number).toBe(10);
+  });
+
+  it("usa cronologia, não numeração, para histórico e ciclos restantes do Studio integrado", () => {
+    const selected = selectSequentialScheduleCycles(liveStudioCycles());
+    const currentCycle = selected.find((item) => item.cycle_number === 11);
+    expect(currentCycle).toBeDefined();
+    expect(selectPreviousPrescriptionCycle(selected, currentCycle!)?.cycle_number).toBe(9);
+
+    expect(isPrescriptionHistoryBeforeTarget({ training_cycle_id: "cycle-9" }, currentCycle!, selected)).toBe(true);
+    expect(isPrescriptionHistoryBeforeTarget({ training_cycle_id: "cycle-10" }, currentCycle!, selected)).toBe(false);
+    expect(isPrescriptionHistoryBeforeTarget({ training_cycle_id: "cycle-missing" }, currentCycle!, selected)).toBe(false);
+    expect(isPrescriptionHistoryBeforeTarget({}, currentCycle!, selected)).toBe(false);
+
+    expect(selectPrescriptionTargets({
+      cycles: selected,
+      mode: "remaining",
+      today: new Date(2026, 8, 8),
+      includeAlreadyPrepared: true,
+    }).map((item) => item.cycle_number)).toEqual([11, 10, 12]);
   });
 
   it("colapsa duplicatas MFIT quase idênticas apenas na visualização do perfil", () => {
@@ -160,6 +227,22 @@ describe("prescriptionSchedule", () => {
         status: "pending",
         has_workouts: true,
       }),
+    ]);
+  });
+
+  it("mantém a ordem cronológica quando ciclos 5 e 6 duplicam as datas dos ciclos 1 e 2", () => {
+    const duplicated = [
+      cycle(1, "2026-04-28", "2026-06-08", { status: "completed", has_workouts: false }),
+      cycle(2, "2026-06-09", "2026-07-20", { status: "completed", has_workouts: false }),
+      cycle(3, "2026-08-04", "2026-09-14", { status: "active", has_workouts: true }),
+      cycle(5, "2026-04-30", "2026-06-10", { status: "completed", has_workouts: true }),
+      cycle(6, "2026-06-10", "2026-07-22", { status: "completed", has_workouts: true }),
+    ];
+
+    expect(collapseOverlappingCyclesForDisplay(duplicated)).toEqual([
+      expect.objectContaining({ id: "cycle-5", cycle_number: 1, start_date: "2026-04-28", end_date: "2026-06-08", has_workouts: true }),
+      expect.objectContaining({ id: "cycle-6", cycle_number: 2, start_date: "2026-06-09", end_date: "2026-07-20", has_workouts: true }),
+      expect.objectContaining({ id: "cycle-3", cycle_number: 3, start_date: "2026-08-04", end_date: "2026-09-14", has_workouts: true }),
     ]);
   });
 
@@ -194,6 +277,234 @@ describe("prescriptionSchedule", () => {
       .toEqual([9, 10, 11, 12]);
   });
 
+  it("mantém o treino antigo publicado até a nova matrícula ter ciclo atual materializado", () => {
+    const oldPublished = cycle(4, "2026-07-01", "2026-08-11", {
+      id: "old-cycle",
+      enrollment_id: "old-enrollment",
+      status: "active",
+      has_workouts: true,
+      delivery_status: "viewed",
+    });
+    const newEmpty = cycle(1, "2026-08-12", "2026-09-22", {
+      id: "new-empty",
+      enrollment_id: "new-enrollment",
+      status: "active",
+      has_workouts: false,
+      delivery_status: null,
+    });
+
+    const selected = selectStudentWorkoutCycleWindow([newEmpty], {
+      carriedOverCycle: oldPublished,
+      planDurationDays: 42,
+      today: new Date(2026, 7, 20),
+    });
+
+    expect(selected.cycles.map((item) => item.id)).toEqual(["old-cycle", "new-empty"]);
+    expect(selected.preferredCycle?.id).toBe("old-cycle");
+  });
+
+  it("troca para o ciclo atual real assim que a nova publicação materializada existe", () => {
+    const oldPublished = cycle(4, "2026-07-01", "2026-08-11", {
+      id: "old-cycle",
+      enrollment_id: "old-enrollment",
+      status: "active",
+      has_workouts: true,
+      delivery_status: "viewed",
+    });
+    const newPublished = cycle(1, "2026-08-12", "2026-09-22", {
+      id: "new-published",
+      enrollment_id: "new-enrollment",
+      status: "active",
+      has_workouts: true,
+      delivery_status: "sent",
+    });
+
+    const selected = selectStudentWorkoutCycleWindow([newPublished], {
+      carriedOverCycle: oldPublished,
+      planDurationDays: 42,
+      today: new Date(2026, 7, 20),
+    });
+
+    expect(selected.preferredCycle?.id).toBe("new-published");
+    expect(selected.cycles.map((item) => item.id)).toEqual(["new-published"]);
+  });
+
+  it("não ressuscita carryover quando a nova matrícula já teve publicação e o próximo slot está vazio", () => {
+    const oldPublished = cycle(4, "2026-07-01", "2026-08-11", {
+      id: "old-cycle",
+      enrollment_id: "old-enrollment",
+      has_workouts: true,
+    });
+    const newPublishedExpired = cycle(1, "2026-08-12", "2026-09-22", {
+      id: "new-published-expired",
+      enrollment_id: "new-enrollment",
+      status: "completed",
+      has_workouts: true,
+    });
+    const newCurrentEmpty = cycle(2, "2026-09-23", "2026-11-03", {
+      id: "new-current-empty",
+      enrollment_id: "new-enrollment",
+      status: "active",
+      has_workouts: false,
+    });
+
+    const selected = selectStudentWorkoutCycleWindow([newPublishedExpired, newCurrentEmpty], {
+      carriedOverCycle: oldPublished,
+      planDurationDays: 84,
+      today: new Date(2026, 9, 1),
+    });
+
+    expect(selected.cycles.map((item) => item.id)).toEqual(["new-published-expired", "new-current-empty"]);
+    expect(selected.preferredCycle?.id).toBe("new-published-expired");
+  });
+
+  it("usa somente o carryover explícito da matrícula vigente em renovações repetidas", () => {
+    const firstHistorical = cycle(2, "2026-06-01", "2026-07-12", {
+      id: "not-current-carryover",
+      enrollment_id: "first-enrollment",
+      has_workouts: true,
+    });
+    const explicitCarryover = cycle(3, "2026-07-13", "2026-08-23", {
+      id: "explicit-carryover",
+      enrollment_id: "second-enrollment",
+      has_workouts: true,
+    });
+    const newEmpty = cycle(1, "2026-08-24", "2026-10-04", {
+      id: "third-renewal-empty",
+      enrollment_id: "third-enrollment",
+      status: "active",
+    });
+
+    const selected = selectStudentWorkoutCycleWindow([newEmpty], {
+      carriedOverCycle: explicitCarryover,
+      planDurationDays: 42,
+      today: new Date(2026, 8, 1),
+    });
+
+    expect(selected.cycles.map((item) => item.id)).toEqual(["explicit-carryover", "third-renewal-empty"]);
+    expect(selected.cycles.map((item) => item.id)).not.toContain(firstHistorical.id);
+    expect(selected.preferredCycle?.id).toBe("explicit-carryover");
+  });
+
+  it("mantém comportamento legado sem carryover: ciclo atual vazio não cai para histórico", () => {
+    const currentEmpty = cycle(2, "2026-08-01", "2026-09-11", {
+      id: "current-empty",
+      status: "active",
+      has_workouts: false,
+    });
+
+    const selected = selectStudentWorkoutCycleWindow([currentEmpty], {
+      planDurationDays: 42,
+      today: new Date(2026, 7, 20),
+    });
+
+    expect(selected.cycles.map((item) => item.id)).toEqual(["current-empty"]);
+    expect(selected.preferredCycle?.id).toBe("current-empty");
+  });
+
+  it("limpeza explícita na matrícula nova bloqueia fallback para carryover", () => {
+    const oldPublished = cycle(4, "2026-07-01", "2026-08-11", {
+      id: "old-cycle",
+      enrollment_id: "old-enrollment",
+      has_workouts: true,
+    });
+    const clearedCurrent = cycle(1, "2026-08-12", "2026-09-22", {
+      id: "cleared-current",
+      enrollment_id: "new-enrollment",
+      status: "active",
+      has_workouts: true,
+      prescription_cleared_at: "2026-08-20T12:00:00Z",
+    });
+
+    const selected = selectStudentWorkoutCycleWindow([clearedCurrent], {
+      carriedOverCycle: oldPublished,
+      planDurationDays: 42,
+      today: new Date(2026, 7, 20),
+    });
+
+    expect(selected.preferredCycle?.id).toBe("cleared-current");
+    expect(selected.cycles.map((item) => item.id)).toEqual(["cleared-current"]);
+  });
+
+  it("publicação nova posterior vence limpeza de ciclo antigo sem reabrir carryover", () => {
+    const oldPublished = cycle(4, "2026-07-01", "2026-08-11", {
+      id: "old-cycle",
+      enrollment_id: "old-enrollment",
+      has_workouts: true,
+    });
+    const clearedNewFirst = cycle(1, "2026-08-12", "2026-09-22", {
+      id: "cleared-new-first",
+      enrollment_id: "new-enrollment",
+      status: "completed",
+      has_workouts: true,
+      prescription_cleared_at: "2026-08-20T12:00:00Z",
+    });
+    const publishedNewCurrent = cycle(2, "2026-09-23", "2026-11-03", {
+      id: "published-new-current",
+      enrollment_id: "new-enrollment",
+      status: "active",
+      has_workouts: true,
+      delivery_status: "sent",
+    });
+
+    const selected = selectStudentWorkoutCycleWindow([clearedNewFirst, publishedNewCurrent], {
+      carriedOverCycle: oldPublished,
+      planDurationDays: 84,
+      today: new Date(2026, 9, 1),
+    });
+
+    expect(selected.cycles.map((item) => item.id)).toEqual(["cleared-new-first", "published-new-current"]);
+    expect(selected.preferredCycle?.id).toBe("published-new-current");
+  });
+
+  it("não usa carryover revogado, substituído, futuro, limpo ou de outro aluno/empresa", () => {
+    const currentEmpty = cycle(1, "2026-08-12", "2026-09-22", {
+      id: "new-empty",
+      enrollment_id: "new-enrollment",
+      status: "active",
+    });
+    const baseCarryover = cycle(4, "2026-07-01", "2026-08-11", {
+      id: "carryover",
+      enrollment_id: "old-enrollment",
+      student_id: "student-1",
+      company_id: "company-1",
+      has_workouts: true,
+    });
+    const cases = [
+      { ...baseCarryover, status: "superseded" },
+      { ...baseCarryover, superseded_by_cycle_id: "replacement" },
+      { ...baseCarryover, start_date: "2026-08-25", end_date: "2026-10-05" },
+      { ...baseCarryover, prescription_cleared_at: "2026-08-20T12:00:00Z" },
+    ];
+
+    for (const carriedOverCycle of cases) {
+      const selected = selectStudentWorkoutCycleWindow([currentEmpty], {
+        carriedOverCycle,
+        expectedStudentId: "student-1",
+        expectedCompanyId: "company-1",
+        planDurationDays: 42,
+        today: new Date(2026, 7, 20),
+      });
+      expect(selected.cycles.map((item) => item.id)).toEqual(["new-empty"]);
+      expect(selected.preferredCycle?.id).toBe("new-empty");
+    }
+
+    for (const carriedOverCycle of [
+      { ...baseCarryover, student_id: "student-2" },
+      { ...baseCarryover, company_id: "company-2" },
+    ]) {
+      const selected = selectStudentWorkoutCycleWindow([currentEmpty], {
+        carriedOverCycle,
+        expectedStudentId: "student-1",
+        expectedCompanyId: "company-1",
+        planDurationDays: 42,
+        today: new Date(2026, 7, 20),
+      });
+      expect(selected.cycles.map((item) => item.id)).toEqual(["new-empty"]);
+      expect(selected.preferredCycle?.id).toBe("new-empty");
+    }
+  });
+
   it("preserva dois programas materializados mesmo quando suas datas se sobrepõem", () => {
     const canonical = cycle(1, "2026-08-01", "2026-09-11", { has_workouts: true });
     const imported = cycle(9, "2026-08-02", "2026-09-12", { has_workouts: true });
@@ -202,4 +513,38 @@ describe("prescriptionSchedule", () => {
     expect(selectCyclesForProgramHistory([canonical, imported, emptyFuture], 42, 42).map((item) => item.id))
       .toEqual([canonical.id, imported.id]);
   });
+});
+
+describe('contract validity regressions (synthetic)', () => {
+  const enrollment = { id: 'enrollment-1', status: 'active', start_date: '2026-01-01', end_date: '2026-12-31', training_start_date: '2025-01-01' };
+  it('uses actual enrollment dates instead of nominal plan count; history does not consume slots', () => {
+    const history = cycle(18, '2025-01-01', '2025-02-11', { has_workouts: true });
+    const schedule = Array.from({ length: 9 }, (_, index) => {
+      const start = new Date(Date.UTC(2026, 0, 1 + index * 42));
+      const end = new Date(Math.min(Date.UTC(2026, 11, 31), +start + 41 * 86400000));
+      return cycle(index + 20, start.toISOString().slice(0, 10), end.toISOString().slice(0, 10));
+    });
+    const result = selectCurrentPlanCycleWindow([history, ...schedule], 168, 42, { enrollment });
+    expect(result.map(item => item.id)).toEqual(schedule.map(item => item.id));
+    expect(result.at(-1)?.end_date).toBe(enrollment.end_date);
+  });
+  it('selects the dated current enrollment over stale active and future renewal', () => {
+    expect(selectPrescriptionEnrollment([
+      { id: 'old', status: 'active', start_date: '2025-01-01', end_date: '2025-12-31' },
+      { ...enrollment, status: 'awaiting_training' },
+      { id: 'future', status: 'active', start_date: '2027-01-01', end_date: '2027-12-31' },
+    ], { today: new Date(2026, 5, 1) })?.id).toBe(enrollment.id);
+  });
+  it('preserves offline history outside the term without consuming current agenda', () => {
+    const offline = cycle(5, '2025-01-01', '2025-02-11', { prescribed_offline_at: '2025-01-01T12:00:00Z' });
+    const current = cycle(20, '2026-01-01', '2026-02-11');
+    expect(selectCyclesForProgramHistory([offline, current], 168, 42, { enrollment }).map(item => item.id)).toContain(offline.id);
+  });
+  it('uses an explicit sequence phase independently from the presentation label', () => {
+    expect(longitudinalPhase(5, { sequence_phase: 'acumulacao', sequence_number: 18 })).toBe('acumulacao');
+  });
+});
+it('selects a current commercial enrollment even while its training start is delayed', () => {
+ const delayed = { id: 'delayed', status: 'active', start_date: '2026-01-01', end_date: '2026-12-31', training_start_date: '2026-03-01' };
+ expect(selectPrescriptionEnrollment([delayed], { today: '2026-02-01' })?.id).toBe('delayed');
 });

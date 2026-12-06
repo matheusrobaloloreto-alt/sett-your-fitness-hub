@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { assertTenantAccess, HttpError } from "../_shared/tenant-auth.ts";
+import { requireCompanyFeature } from "../_shared/company-feature-entitlements.ts";
 
 type BnitoAction = "review" | "ask" | "contextual";
 
@@ -413,7 +414,7 @@ async function loadProfessorContext(
       .limit(1),
     supabase
       .from("functional_assessments")
-      .select("created_at, modalidade, nivel, historico_lesoes, report_text, assessment_json")
+      .select("created_at, modalidade, nivel, historico_lesoes, report_text, assessment_json").eq("status", "completed")
       .eq("student_id", studentId)
       .order("created_at", { ascending: false })
       .limit(1),
@@ -537,6 +538,7 @@ serve(async (req) => {
         requireStaff: true,
       });
     }
+    await requireCompanyFeature(createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY), companyId || "", "hasPrescription");
     const picked = pickModel(action, question, body.context || "");
     const aiConfig = await loadCompanyAiConfig(companyId);
 

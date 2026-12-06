@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
+import { canRoleUseModule } from "@/lib/rolePermissionPolicy";
 
 export type PermissionModule =
   | "dashboard"
@@ -31,13 +32,15 @@ interface UseRolePermissionsReturn {
   canAccess: (module: PermissionModule) => boolean;
   permissions: RolePermission[];
   loading: boolean;
+  lookupFailed: boolean;
 }
 
-export function useRolePermissions(): UseRolePermissionsReturn {
+export function useRolePermissions(companyScope?: string | null): UseRolePermissionsReturn {
   const { user, role, loading: authLoading } = useAuth();
   const [permissions, setPermissions] = useState<RolePermission[]>([]);
   const [userRoles, setUserRoles] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
+  const [lookupFailed, setLookupFailed] = useState(false);
 
   useEffect(() => {
     if (authLoading || !user) {
@@ -53,7 +56,7 @@ export function useRolePermissions(): UseRolePermissionsReturn {
 
     const loadData = async () => {
       // Fetch all roles for the current user
-      const { data: rolesData } = await supabase
+      const { data: rolesData, error: rolesError } = await supabase
         .from("user_roles")
         .select("role")
         .eq("user_id", user.id);
@@ -62,11 +65,15 @@ export function useRolePermissions(): UseRolePermissionsReturn {
       setUserRoles(roles);
 
       // Fetch permissions for all relevant roles
-      const { data: permsData } = await supabase
+      const permissionsQuery = supabase
         .from("role_permissions")
         .select("role, module, enabled");
+      const { data: permsData, error: permissionsError } = await (
+        companyScope ? permissionsQuery.eq("company_id", companyScope) : permissionsQuery
+      );
 
       setPermissions((permsData as RolePermission[]) || []);
+      setLookupFailed(Boolean(rolesError || permissionsError));
       setLoading(false);
     };
 
@@ -95,7 +102,7 @@ export function useRolePermissions(): UseRolePermissionsReturn {
         supabase.removeChannel(channel);
       }
     };
-  }, [user, role, authLoading]);
+  }, [user, role, authLoading, companyScope]);
 
   const canAccess = (module: PermissionModule): boolean => {
     // Admin and master always have full access
@@ -106,6 +113,8 @@ export function useRolePermissions(): UseRolePermissionsReturn {
     const rolesToCheck = userRoles.length > 0 ? userRoles : (role ? [role] : []);
 
     for (const r of rolesToCheck) {
+      if (!canRoleUseModule(r, module)) continue;
+
       // Find explicit permission for this role+module
       const perm = permissions.find(
         (p) => p.role === r && p.module === module
@@ -125,7 +134,7 @@ export function useRolePermissions(): UseRolePermissionsReturn {
     return false;
   };
 
-  return { canAccess, permissions, loading };
+  return { canAccess, permissions, loading, lookupFailed };
 }
 
 // Separate hook for admin to manage all permissions for the company
@@ -149,6 +158,9 @@ export function useManageRolePermissions(companyId: string | null) {
 
   const togglePermission = async (role: string, module: string, enabled: boolean) => {
     if (!companyId) return;
+    if (!canRoleUseModule(role, module)) {
+      return new Error("Este módulo não está disponível para esta função.");
+    }
 
     const { error } = await supabase
       .from("role_permissions")
@@ -172,6 +184,7 @@ export function useManageRolePermissions(companyId: string | null) {
   };
 
   const isEnabled = (role: string, module: string): boolean => {
+    if (!canRoleUseModule(role, module)) return false;
     const perm = permissions.find((p) => p.role === role && p.module === module);
     if (perm !== undefined) return perm.enabled;
     // Default
@@ -181,4 +194,3 @@ export function useManageRolePermissions(companyId: string | null) {
 
   return { permissions, loading, togglePermission, isEnabled, reload: loadPermissions };
 }
-

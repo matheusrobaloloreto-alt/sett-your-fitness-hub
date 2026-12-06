@@ -5,6 +5,10 @@ const managerSource = readFileSync(
   "supabase/functions/whatsapp-manager/index.ts",
   "utf8",
 );
+const connectionProbeSource = readFileSync(
+  "supabase/functions/_shared/whatsappConnectionProbe.ts",
+  "utf8",
+);
 const dispatcherSource = readFileSync(
   "supabase/functions/process-automation-sessions/index.ts",
   "utf8",
@@ -42,18 +46,35 @@ describe("WhatsApp recipient safety contracts", () => {
     );
   });
 
-  it("revalidates the provider session live and persists a stale connection as disconnected", () => {
+  it("revalidates the provider live and requires healthy evidence before marking it missing", () => {
     expect(managerSource).toContain(
       "const verifyLiveOutboundInstance = async () =>",
     );
-    expect(managerSource).toContain(
-      "/instance/connectionState/${instanceName}",
+    expect(managerSource).toContain("probeWhatsAppConnection({");
+    expect(connectionProbeSource).toContain(
+      "/instance/connectionState/${encodeURIComponent(args.instanceName)}",
     );
+    expect(connectionProbeSource).toContain('get("/instance/fetchInstances")');
+    expect(connectionProbeSource).toContain("listResponse.status !== 200");
+    expect(connectionProbeSource).toContain('found ? connectionProviderFailure(404) : { kind: "missing" }');
     expect(managerSource).toMatch(
       /await persistInstance\(\{\s*status: "disconnected",\s*phone_number: null,\s*qr_code: null,?\s*\}\)/,
     );
-    expect(managerSource.match(/await verifyLiveOutboundInstance\(\)/g))
-      .toHaveLength(3);
+    // Sequences add two checks: before creating a chat and before each part.
+    // Pin checks per action so a new safe path cannot mask a removed send guard.
+    for (const [action, expectedChecks] of [
+      ["send-message", 1],
+      ["send-message-sequence", 2],
+      ["send-media", 1],
+      ["edit-message", 1],
+    ] as const) {
+      const start = managerSource.indexOf(`if (action === "${action}") {`);
+      expect(start).toBeGreaterThanOrEqual(0);
+      const next = managerSource.indexOf('\n    if (action ===', start + 1);
+      const actionSource = managerSource.slice(start, next < 0 ? undefined : next);
+      expect(actionSource.match(/await verifyLiveOutboundInstance\(\)/g))
+        .toHaveLength(expectedChecks);
+    }
   });
 
   it("pins JWT verification for the manual WhatsApp manager deploy", () => {
@@ -99,9 +120,11 @@ describe("WhatsApp recipient safety contracts", () => {
     expect(webhookSource).not.toContain(
       'console.error("[flow] Send failed:", await res.text())',
     );
-    expect(webhookSource).toContain(
-      "sanitizeProviderErrorForLog(res.status, issue, rawBody)",
-    );
+    const sender = webhookSource.slice(webhookSource.indexOf('export async function sendText('), webhookSource.indexOf('async function maybeBnitoReply('));
+    expect(sender).toContain("export async function sendText");
+    expect(sender).toContain("throw new Error('dispatch_provider_uncertain')");
+    expect(sender).not.toMatch(/console\.(?:error|log)|res\.text\(/);
+    expect(sender).toContain("dispatchWebhookText");
   });
 
   it("validates a new conversation against the student's registered phone", () => {
@@ -115,9 +138,9 @@ describe("WhatsApp recipient safety contracts", () => {
       "number: evolutionTextRecipient(args.remoteJid)",
     );
     expect(dispatcherSource).toContain("resolveVerifiedWhatsAppRecipient({");
-    expect(dispatcherSource).toContain(
-      "envio automático bloqueado para revisão",
-    );
+    expect(dispatcherSource).toContain("weeklyRecipientResolutionError(verifiedRecipient.code)");
+    expect(dispatcherSource).toContain("weekly_contact_recipient_ambiguous");
+    expect(dispatcherSource).toContain("weekly_contact_recipient_mismatch");
   });
 
   it("includes the student identity in CRM broadcasts", () => {

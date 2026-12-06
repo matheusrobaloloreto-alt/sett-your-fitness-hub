@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Download, Share, Plus, X, MoreVertical } from "lucide-react";
+import { matchRoutes, useLocation } from "react-router-dom";
 
 // Popup "baixar o app". Três modos, porque cada plataforma instala de um jeito:
 //  - android-native: Chrome capturou o beforeinstallprompt (window.__bip) → botão de 1 toque.
@@ -9,6 +10,15 @@ import { Download, Share, Plus, X, MoreVertical } from "lucide-react";
 
 const DISMISS_KEY = "sett_install_dismissed";
 const DISMISS_DAYS = 7;
+const PUBLIC_FORM_ROUTES = [
+  { path: "/cadastro/*" },
+  { path: "/inscricao/*" },
+  { path: "/cadastro-fiscal/*" },
+  { path: "/anamnese/*" },
+  { path: "/anamnese-convite/*" },
+  { path: "/anamnese-interciclos/*" },
+  { path: "/pagamento/*" },
+];
 
 function isStandalone(): boolean {
   return (
@@ -33,6 +43,10 @@ function dismissedRecently(): boolean {
 type Mode = "android-native" | "android-manual" | "ios" | null;
 
 export function InstallPrompt() {
+  const { pathname } = useLocation();
+  const isPublicForm = matchRoutes(PUBLIC_FORM_ROUTES, pathname) !== null;
+  const bannerRef = useRef<HTMLDivElement>(null);
+  const [chatOpen, setChatOpen] = useState(() => document.documentElement.dataset.settChatOpen === "true");
   const [show, setShow] = useState(false);
   const [mode, setMode] = useState<Mode>(null);
 
@@ -52,6 +66,21 @@ export function InstallPrompt() {
     return () => { clearTimeout(t); window.removeEventListener("bip-ready", decide); };
   }, []);
 
+  useEffect(() => {
+    const listener = (event: Event) => setChatOpen(Boolean((event as CustomEvent<{ open: boolean }>).detail.open));
+    window.addEventListener("sett:chat-layout", listener);
+    return () => window.removeEventListener("sett:chat-layout", listener);
+  }, []);
+  useEffect(() => {
+    const node = bannerRef.current;
+    const measure = () => document.documentElement.style.setProperty("--sett-install-height", `${node?.getBoundingClientRect().height || 0}px`);
+    measure();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    if (node) observer?.observe(node);
+    window.addEventListener("resize", measure);
+    return () => { observer?.disconnect(); window.removeEventListener("resize", measure); document.documentElement.style.removeProperty("--sett-install-height"); };
+  }, [show, mode, chatOpen, isPublicForm]);
+
   const dismiss = () => {
     try { localStorage.setItem(DISMISS_KEY, String(Date.now())); } catch { /* ignore */ }
     setShow(false);
@@ -66,10 +95,12 @@ export function InstallPrompt() {
     dismiss();
   };
 
-  if (!show || !mode) return null;
+  if (isPublicForm || !show || !mode || chatOpen) return null;
 
   return (
     <div
+      ref={bannerRef}
+      data-sett-install-prompt
       className="fixed inset-x-0 bottom-0 z-[60] flex justify-center px-3 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))]"
       role="dialog"
       aria-label="Instalar o app"

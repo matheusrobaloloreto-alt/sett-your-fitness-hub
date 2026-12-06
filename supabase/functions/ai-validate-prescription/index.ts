@@ -1,7 +1,15 @@
+import { applyEffectivePrescriptionInput, readEffectivePrescriptionAnamnesis } from "../_shared/prescription/effective-input.ts";
+import { clinicalRiskText } from "../_shared/prescription/clinicalContext.ts";
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { canonicalMuscleSlug, normalizeExerciseCategories } from "../_shared/exerciseTaxonomy.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { assertTenantAccess, HttpError } from "../_shared/tenant-auth.ts";
-import { targetVolumeFactor } from "../_shared/prescription/volumeRules.ts";
+import { requireCompanyFeature } from "../_shared/company-feature-entitlements.ts";
+import { buildCatalogVolumeSummary, canonicalCatalogTargets } from "../_shared/prescription/catalogVolume.ts";
+import { fetchExerciseRelations } from "../_shared/prescription/catalogRows.ts";
+import { getVolumeRangeForGroup, reviewWeeklyVolume } from "../_shared/prescription/volumeRules.ts";
+import { buildPrescriptionInputFromEdgePayload } from "../_shared/prescription/adapters/inputAdapter.ts";
+import type { PrescriptionInput } from "../_shared/prescription/types.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -26,6 +34,7 @@ interface ExerciseCatalogEntry {
   id: string;
   name: string;
   muscle_group: string | null;
+  categories?: string[];
   contraindications: string[];
   regressions: string[];
   progressions: string[];
@@ -56,14 +65,6 @@ function asTextArray(value: unknown): string[] {
   return Array.isArray(value) ? value.map((item) => String(item ?? "").trim()).filter(Boolean) : [];
 }
 
-function chunkArray<T>(items: T[], size: number): T[][] {
-  const chunks: T[][] = [];
-  for (let index = 0; index < items.length; index += size) {
-    chunks.push(items.slice(index, index + size));
-  }
-  return chunks;
-}
-
 async function selectByExerciseIdChunks(
   supabase: any,
   table: string,
@@ -71,15 +72,7 @@ async function selectByExerciseIdChunks(
   exerciseIds: string[],
   options: { companyId?: string | null } = {},
 ) {
-  const rows: any[] = [];
-  for (const ids of chunkArray(exerciseIds, 80)) {
-    let query = supabase.from(table).select(columns).in("exercise_id", ids);
-    if (options.companyId) query = query.eq("company_id", options.companyId);
-    const { data, error } = await query;
-    if (error) return { data: rows, error };
-    rows.push(...((data ?? []) as any[]));
-  }
-  return { data: rows, error: null };
+  return fetchExerciseRelations({ supabase, table, columns, exerciseIds, ...options });
 }
 
 async function requireUser(req: Request) {
@@ -101,7 +94,7 @@ async function loadExerciseCatalog(supabase: any, companyId: string | null) {
   const makeQuery = (from: number, to: number) => {
     const q = supabase
       .from("exercise_library")
-      .select("id, name, muscle_group, is_global, company_id")
+      .select("id, name, muscle_group, categories, is_global, company_id")
       .order("muscle_group", { ascending: true })
       .order("name", { ascending: true })
       .range(from, to);
@@ -117,25 +110,16 @@ async function loadExerciseCatalog(supabase: any, companyId: string | null) {
     if (page.length < CATALOG_PAGE_SIZE) break;
   }
   const exerciseIds = exerciseRows.map((exercise) => exercise.id as string).filter(Boolean);
-  const [targetsResult, groupsResult, overridesResult, metadataResult] = await Promise.all([
+  const [targetsResult, groupsResult, metadataResult] = await Promise.all([
     exerciseIds.length
       ? selectByExerciseIdChunks(
           supabase,
           "exercise_muscle_targets",
-          "exercise_id, muscle_group_id, role, volume_percentage",
+          "exercise_id, muscle_group_id, role, is_primary, volume_percentage",
           exerciseIds,
         )
       : Promise.resolve({ data: [], error: null }),
     supabase.from("muscle_groups").select("id, name"),
-    companyId && exerciseIds.length
-      ? selectByExerciseIdChunks(
-          supabase,
-          "company_exercise_volumes",
-          "exercise_id, muscle_group_id, role, volume_percentage",
-          exerciseIds,
-          { companyId },
-        )
-      : Promise.resolve({ data: [], error: null }),
     exerciseIds.length
       ? selectByExerciseIdChunks(
           supabase,
@@ -148,7 +132,6 @@ async function loadExerciseCatalog(supabase: any, companyId: string | null) {
 
   if (targetsResult.error) throw new Error(`Falha ao carregar alvos musculares: ${targetsResult.error.message}`);
   if (groupsResult.error) throw new Error(`Falha ao carregar grupos musculares: ${groupsResult.error.message}`);
-  if (overridesResult.error) throw new Error(`Falha ao carregar volumes da empresa: ${overridesResult.error.message}`);
   if (metadataResult.error) {
     console.warn("exercise_metadata skipped:", metadataResult.error.message);
   }
@@ -156,24 +139,15 @@ async function loadExerciseCatalog(supabase: any, companyId: string | null) {
   const groupNames = new Map<string, string>();
   for (const group of ((groupsResult.data ?? []) as any[])) groupNames.set(group.id as string, group.name as string);
 
-  const volumeOverrides = new Map<string, { role: string | null; volume_percentage: number }>();
-  for (const override of ((overridesResult.data ?? []) as any[])) {
-    volumeOverrides.set(`${override.exercise_id}:${override.muscle_group_id}`, {
-      role: (override.role as string | null) ?? null,
-      volume_percentage: override.volume_percentage as number,
-    });
-  }
-
   const targetsByExercise = new Map<string, ExerciseCatalogEntry["targets"]>();
   for (const target of ((targetsResult.data ?? []) as any[])) {
     const exerciseId = target.exercise_id as string;
     const muscleGroupId = target.muscle_group_id as string;
-    const override = volumeOverrides.get(`${exerciseId}:${muscleGroupId}`);
     const targets = targetsByExercise.get(exerciseId) ?? [];
     targets.push({
       muscle_group: groupNames.get(muscleGroupId) ?? muscleGroupId,
-      role: override?.role ?? ((target.role as string | null) ?? null),
-      volume_percentage: override?.volume_percentage ?? ((target.volume_percentage as number | null) ?? null),
+      role: (target.role as string | null) ?? (target.is_primary ? "primary" : "secondary"),
+      volume_percentage: (target.role === "primary" || (!target.role && target.is_primary)) ? 100 : 50,
     });
     targetsByExercise.set(exerciseId, targets);
   }
@@ -200,20 +174,45 @@ async function loadExerciseCatalog(supabase: any, companyId: string | null) {
   return exerciseRows.map((exercise) => ({
     id: exercise.id as string,
     name: exercise.name as string,
-    muscle_group: (exercise.muscle_group as string | null) ?? null,
+    muscle_group: canonicalMuscleSlug(exercise.muscle_group),
+    categories: normalizeExerciseCategories(exercise),
     contraindications: metadataByExercise.get(exercise.id as string)?.contraindications ?? [],
     regressions: metadataByExercise.get(exercise.id as string)?.regressions ?? [],
     progressions: metadataByExercise.get(exercise.id as string)?.progressions ?? [],
     equivalent_substitutes: metadataByExercise.get(exercise.id as string)?.equivalent_substitutes ?? [],
     pain_limitation_tags: metadataByExercise.get(exercise.id as string)?.pain_limitation_tags ?? [],
-    targets: targetsByExercise.get(exercise.id as string) ?? [],
+    targets: canonicalCatalogTargets(targetsByExercise.get(exercise.id as string) ?? []),
   }));
 }
 
-function validateLibraryUsage(plan: unknown, validExerciseIds: Set<string>) {
+async function loadTrustedLegacyExerciseIds(supabase: any, cycleId: unknown, companyId: string | null) {
+  if (typeof cycleId !== "string" || !cycleId.trim() || !companyId) return new Set<string>();
+
+  const { data, error } = await supabase
+    .from("workouts")
+    .select("exercises")
+    .eq("cycle_id", cycleId)
+    .eq("company_id", companyId)
+    .is("superseded_at", null);
+  if (error) throw new Error(`Falha ao confirmar exercicios legados do ciclo: ${error.message}`);
+
+  const exerciseIds: unknown[] = ((data ?? []) as any[]).flatMap((workout: any) => (
+    Array.isArray(workout?.exercises)
+      ? workout.exercises.map((exercise: any) => exercise?.exercise_id)
+      : []
+  ));
+  return new Set<string>(exerciseIds.filter((id): id is string => typeof id === "string" && Boolean(id.trim())));
+}
+
+function validateLibraryUsage(
+  plan: unknown,
+  validExerciseIds: Set<string>,
+  trustedLegacyExerciseIds: ReadonlySet<string> = new Set(),
+) {
   const missing: string[] = [];
   const invalid: string[] = [];
-  if (!isRecord(plan) || !Array.isArray(plan.workouts)) return { valid: true, missing, invalid };
+  const legacy: string[] = [];
+  if (!isRecord(plan) || !Array.isArray(plan.workouts)) return { valid: true, missing, invalid, legacy };
 
   plan.workouts.forEach((workout, workoutIndex) => {
     if (!isRecord(workout) || !Array.isArray(workout.exercises)) return;
@@ -225,39 +224,20 @@ function validateLibraryUsage(plan: unknown, validExerciseIds: Set<string>) {
         missing.push(label);
         return;
       }
-      if (!validExerciseIds.has(exerciseId)) invalid.push(`${label}:${exerciseId}`);
+      if (validExerciseIds.has(exerciseId)) return;
+      if (trustedLegacyExerciseIds.has(exerciseId)) {
+        legacy.push(`${label}:${exerciseId}`);
+        return;
+      }
+      invalid.push(`${label}:${exerciseId}`);
     });
   });
 
-  return { valid: missing.length === 0 && invalid.length === 0, missing, invalid };
+  return { valid: missing.length === 0 && invalid.length === 0, missing, invalid, legacy };
 }
 
 function buildVolumeSummary(plan: unknown, catalog: ExerciseCatalogEntry[]) {
-  const exerciseMap = new Map(catalog.map((exercise) => [exercise.id, exercise]));
-  const weeklySets = new Map<string, number>();
-  if (!isRecord(plan) || !Array.isArray(plan.workouts)) return [];
-
-  for (const workout of plan.workouts) {
-    if (!isRecord(workout) || !Array.isArray(workout.exercises)) continue;
-    for (const exercise of workout.exercises) {
-      if (!isRecord(exercise)) continue;
-      const sets = typeof exercise.sets === "number" ? exercise.sets : Number(exercise.sets || 0);
-      if (!Number.isFinite(sets) || sets <= 0) continue;
-      const catalogExercise = exerciseMap.get(String(exercise.exercise_id || ""));
-      const targets = catalogExercise?.targets?.length
-        ? catalogExercise.targets
-        : [{ muscle_group: clean(exercise.muscle_group || catalogExercise?.muscle_group || "nao_informado"), role: "primary", volume_percentage: 100 }];
-      for (const target of targets) {
-        const multiplier = targetVolumeFactor(target);
-        weeklySets.set(target.muscle_group, (weeklySets.get(target.muscle_group) ?? 0) + sets * multiplier);
-      }
-    }
-  }
-
-  return Array.from(weeklySets.entries()).map(([muscle_group, weekly_sets]) => ({
-    muscle_group,
-    weekly_sets: Math.round(weekly_sets * 10) / 10,
-  }));
+  return buildCatalogVolumeSummary(plan, catalog);
 }
 
 function extractOhsCompensations(assessmentContext: unknown) {
@@ -285,8 +265,10 @@ function metadataMatchesRisk(exercise: ExerciseCatalogEntry | undefined, riskTex
 }
 
 function validatePrescription(args: {
+  volumeInput: PrescriptionInput;
   plan: unknown;
   catalog: ExerciseCatalogEntry[];
+  trustedLegacyExerciseIds?: ReadonlySet<string>;
   objective: unknown;
   fitness_level: unknown;
   anamnese_context: unknown;
@@ -325,7 +307,11 @@ function validatePrescription(args: {
     }
   });
 
-  const library = validateLibraryUsage(args.plan, new Set(args.catalog.map((exercise) => exercise.id)));
+  const library = validateLibraryUsage(
+    args.plan,
+    new Set(args.catalog.map((exercise) => exercise.id)),
+    args.trustedLegacyExerciseIds,
+  );
   if (!library.valid) {
     add({
       severity: "blocker",
@@ -335,8 +321,17 @@ function validatePrescription(args: {
       source: "biblioteca",
     });
   }
+  if (library.legacy.length > 0) {
+    add({
+      severity: "warning",
+      code: "legacy_library_reference_preserved",
+      message: "O plano mantém exercícios legados que já estavam salvos no ciclo.",
+      recommendation: "Substitua-os pela biblioteca atual quando houver uma equivalência confirmada.",
+      source: "biblioteca",
+    });
+  }
 
-  const plan = isRecord(args.plan) ? args.plan : {};
+  const plan = planRecord || {};
   const duration = Number(plan.duration_weeks || 0);
   if (duration && duration !== 6) {
     add({
@@ -348,9 +343,8 @@ function validatePrescription(args: {
     });
   }
 
-  const text = normalizeText({ plan, anamnese: args.anamnese_context, assessment: args.assessment_context });
+  const text = `${normalizeText({ plan, assessment: args.assessment_context })} ${clinicalRiskText({ anamneseContext: args.anamnese_context })}`;
   const levelText = normalizeText(args.fitness_level);
-  const objectiveText = normalizeText(args.objective);
   const painActive = /(dor|eva\s*[4-9]|eva\s*10|joelho|lombar|ombro|tornozelo|quadril|lesao|lesoes)/.test(text);
   const exerciseMap = new Map(args.catalog.map((exercise) => [exercise.id, exercise]));
 
@@ -385,19 +379,7 @@ function validatePrescription(args: {
     });
   }
 
-  const volume_review = buildVolumeSummary(args.plan, args.catalog).map((item) => {
-    const highLimit = levelText.includes("inic") ? 12 : 16;
-    const lowLimit = objectiveText.includes("hipertrof") ? 8 : 6;
-    return {
-      ...item,
-      status: item.weekly_sets < lowLimit ? "baixo" : item.weekly_sets > highLimit ? "alto" : "ok",
-      note: item.weekly_sets < lowLimit
-        ? "Volume baixo se este grupo for prioridade."
-        : item.weekly_sets > highLimit
-          ? "Volume alto; revisar tolerancia, recuperacao e dor."
-          : "Volume dentro de faixa conservadora.",
-    };
-  });
+  const volume_review = reviewWeeklyVolume(buildVolumeSummary(args.plan, args.catalog), args.volumeInput);
 
   for (const item of volume_review) {
     if (item.status === "alto") {
@@ -405,7 +387,7 @@ function validatePrescription(args: {
         severity: "warning",
         code: `high_volume_${normalizeText(item.muscle_group).replace(/\s+/g, "_")}`,
         message: `${item.muscle_group}: ${item.weekly_sets} series/semana estimadas.`,
-        recommendation: levelText.includes("inic") ? "Reduzir para <=12 series/semana." : "Reduzir para <=16 series/semana na versao atual da metodologia.",
+        recommendation: `Reduzir para <=${getVolumeRangeForGroup(item.muscle_group, args.volumeInput.fitnessLevel, args.volumeInput).mrv} series/semana para este grupo e contexto.`,
         source: "volume",
       });
     }
@@ -489,13 +471,29 @@ serve(async (req) => {
   if (!claims) return jsonResponse({ error: "Unauthorized" }, 401);
 
   try {
-    const body = await req.json();
+    const payload = await req.json();
     const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_KEY);
-    const companyId = await resolveValidationCompanyId(supabase, claims, body);
-    const catalog = await loadExerciseCatalog(supabase, companyId);
+    const companyId = await resolveValidationCompanyId(supabase, claims, payload);
+    await requireCompanyFeature(supabase, companyId || "", "hasPrescription");
+    let body = payload;
+    if (companyId && payload.student_id) {
+      const userSupabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+        global: { headers: { Authorization: req.headers.get("Authorization") || "" } },
+      });
+      const effective = await readEffectivePrescriptionAnamnesis(userSupabase, {
+        companyId, studentId: payload.student_id,
+      });
+      body = applyEffectivePrescriptionInput(payload, effective, "strength", { validationOnly: true });
+    }
+    const [catalog, trustedLegacyExerciseIds] = await Promise.all([
+      loadExerciseCatalog(supabase, companyId),
+      loadTrustedLegacyExerciseIds(supabase, body.cycle_id, companyId),
+    ]);
     const result = validatePrescription({
+      volumeInput: buildPrescriptionInputFromEdgePayload({ payload: body, catalog: [] }).input,
       plan: body.plan ?? { workouts: body.workouts ?? [] },
       catalog,
+      trustedLegacyExerciseIds,
       objective: body.objective,
       fitness_level: body.fitness_level,
       anamnese_context: body.anamnese_context,

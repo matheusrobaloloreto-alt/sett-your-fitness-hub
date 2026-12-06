@@ -1,5 +1,6 @@
 import { normalizeText } from "./presets.ts";
 import type { ExerciseCatalogEntry, RestrictionRule } from "./types.ts";
+import { canonicalMuscleSlug, canonicalCategorySlug, normalizeExerciseCategories } from "../exerciseTaxonomy.ts";
 
 export interface ExercisePickRequest {
   catalog: ExerciseCatalogEntry[];
@@ -10,8 +11,11 @@ export interface ExercisePickRequest {
   equipment?: unknown;
   fitnessLevel?: unknown;
   preferredMuscleGroup?: string;
+  preferredCategory?: string;
   preferredPattern?: string;
   preferredExerciseIds?: Set<string>;
+  /** Deterministic rotation across similarly scored catalog options. */
+  rotationSeed?: number;
 }
 
 type PreparedExercise = {
@@ -20,6 +24,7 @@ type PreparedExercise = {
   metadata: string;
   equipment: string;
   muscleGroup: string;
+  categories: string[];
 };
 
 type PreparedRestriction = {
@@ -36,8 +41,15 @@ type PreparedRequest = {
   requestedEquipment: string;
   level: string;
   preferredMuscleGroup: string;
+  preferredCategory: string;
   preferredPattern: string;
   restrictions: PreparedRestriction[];
+};
+
+type CompetitivePool = {
+  bestScore: number;
+  best: ExerciseCatalogEntry[];
+  runnerUp: ExerciseCatalogEntry[];
 };
 
 const catalogIndexCache = new WeakMap<ExerciseCatalogEntry[], PreparedExercise[]>();
@@ -49,6 +61,7 @@ function prepareExercise(exercise: ExerciseCatalogEntry): PreparedExercise {
       exercise.name,
       exercise.description,
       exercise.muscle_group,
+      exercise.categories?.join(" "),
       exercise.difficulty,
       exercise.equipment,
       exercise.targets?.map((target) => `${target.muscle_group} ${target.role ?? ""}`).join(" "),
@@ -60,7 +73,8 @@ function prepareExercise(exercise: ExerciseCatalogEntry): PreparedExercise {
       exercise.pain_limitation_tags,
     ]),
     equipment: normalizeText([exercise.name, exercise.equipment].join(" ")),
-    muscleGroup: normalizeText(exercise.muscle_group),
+    muscleGroup: canonicalMuscleSlug(exercise.muscle_group) || "",
+    categories: normalizeExerciseCategories(exercise),
   };
 }
 
@@ -78,7 +92,8 @@ function prepareRequest(request: ExercisePickRequest): PreparedRequest {
     equipment: normalizeText(request.equipment),
     requestedEquipment: normalizeRequestedEquipment(request.equipment),
     level: normalizeText(request.fitnessLevel),
-    preferredMuscleGroup: normalizeText(request.preferredMuscleGroup),
+    preferredMuscleGroup: canonicalMuscleSlug(request.preferredMuscleGroup) || "",
+    preferredCategory: canonicalCategorySlug(request.preferredCategory) || "",
     preferredPattern: normalizeText(request.preferredPattern),
     restrictions: (request.restrictions || []).map((rule) => ({
       active: rule.active,
@@ -144,7 +159,9 @@ function scorePreparedExercise(prepared: PreparedExercise, request: ExercisePick
     score += pieces.filter((piece) => text.includes(piece)).length;
   }
 
-  if (normalized.preferredMuscleGroup && prepared.muscleGroup.includes(normalized.preferredMuscleGroup)) score += 4;
+  if (normalized.preferredMuscleGroup && (prepared.muscleGroup === normalized.preferredMuscleGroup ||
+    exercise.targets?.some((target) => canonicalMuscleSlug(target.muscle_group) === normalized.preferredMuscleGroup))) score += 4;
+  if (normalized.preferredCategory && prepared.categories.includes(normalized.preferredCategory)) score += 4;
   if (normalized.preferredPattern && text.includes(normalized.preferredPattern)) score += 4;
   if (normalized.equipment && text.includes(normalized.equipment)) score += 2;
   if (normalized.level.includes("inic") && /avanc|complex|olimp|snatch|clean|salto/.test(text)) score -= 5;
@@ -177,6 +194,7 @@ export function pickCatalogExercise(request: ExercisePickRequest): ExerciseCatal
       for (const equivalentId of prepared.exercise.equivalent_substitutes || []) equivalentIds.add(equivalentId);
     }
   }
+  const equivalentCandidates: ExerciseCatalogEntry[] = [];
   for (const prepared of catalog) {
     const exercise = prepared.exercise;
     if (
@@ -185,23 +203,42 @@ export function pickCatalogExercise(request: ExercisePickRequest): ExerciseCatal
       !isHardExcluded(exercise) &&
       !request.usedIds?.has(exercise.id) &&
       scorePreparedExercise(prepared, request, normalized) > 0
-    ) return exercise;
+    ) equivalentCandidates.push(exercise);
   }
+  const rotationSeed = Math.max(0, Math.floor(Number(request.rotationSeed) || 0));
+  if (equivalentCandidates.length) return equivalentCandidates[rotationSeed % equivalentCandidates.length];
 
-  let bestNotUsed: { exercise: ExerciseCatalogEntry; score: number } | null = null;
-  let bestAcceptable: { exercise: ExerciseCatalogEntry; score: number } | null = null;
+  const createPool = (): CompetitivePool => ({ bestScore: Number.NEGATIVE_INFINITY, best: [], runnerUp: [] });
+  const addCompetitive = (pool: CompetitivePool, exercise: ExerciseCatalogEntry, score: number) => {
+    if (score > pool.bestScore) {
+      pool.runnerUp = score === pool.bestScore + 1 ? pool.best : [];
+      pool.best = [exercise];
+      pool.bestScore = score;
+    } else if (score === pool.bestScore) {
+      pool.best.push(exercise);
+    } else if (score === pool.bestScore - 1) {
+      pool.runnerUp.push(exercise);
+    }
+  };
+  const notUsed = createPool();
+  const acceptable = createPool();
   for (const prepared of catalog) {
     const exercise = prepared.exercise;
     if (isHardExcluded(exercise) || !isPreparedEquipmentCompatible(prepared.equipment, normalized.requestedEquipment)) continue;
     const score = scorePreparedExercise(prepared, request, normalized);
     if (score <= 0) continue;
-    if (!bestAcceptable || score > bestAcceptable.score) bestAcceptable = { exercise, score };
-    if (!request.usedIds?.has(exercise.id) && (!bestNotUsed || score > bestNotUsed.score)) {
-      bestNotUsed = { exercise, score };
-    }
+    addCompetitive(acceptable, exercise, score);
+    if (!request.usedIds?.has(exercise.id)) addCompetitive(notUsed, exercise, score);
   }
 
-  return bestNotUsed?.exercise || bestAcceptable?.exercise || null;
+  const chooseCompetitive = (pool: CompetitivePool) => {
+    const length = pool.best.length + pool.runnerUp.length;
+    if (!length) return null;
+    const index = rotationSeed % length;
+    return index < pool.best.length ? pool.best[index] : pool.runnerUp[index - pool.best.length];
+  };
+
+  return chooseCompetitive(notUsed) || chooseCompetitive(acceptable);
 }
 
 export function safeExerciseName(exercise: ExerciseCatalogEntry | null) {

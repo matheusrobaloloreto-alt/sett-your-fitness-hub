@@ -8,8 +8,16 @@ import { supabase } from "@/integrations/supabase/client";
 import { StudentTimeline } from "@/components/admin/StudentTimeline";
 import { StudentFilesPanel } from "@/components/admin/StudentFilesPanel";
 import { WeeklyContactToggle } from "@/components/admin/WeeklyContactToggle";
+import { AthleticClubStar } from "@/components/AthleticClubStar";
 
-interface StudentRow { id: string; full_name: string; company_id: string; weekly_contact_enabled: boolean; }
+interface StudentRow {
+  id: string;
+  full_name: string;
+  company_id: string;
+  phone: string | null;
+  whatsapp: string | null;
+  country_code: string | null;
+}
 
 export default function StudentHub() {
   const { id } = useParams<{ id: string }>();
@@ -23,7 +31,7 @@ export default function StudentHub() {
       if (!id) { setLoading(false); return; }
       const { data } = await (supabase as any)
         .from("students")
-        .select("id, full_name, company_id, weekly_contact_enabled")
+        .select("id, full_name, company_id, phone, whatsapp, country_code")
         .eq("id", id)
         .maybeSingle();
       if (on) { setStudent(data ?? null); setLoading(false); }
@@ -35,16 +43,22 @@ export default function StudentHub() {
   if (!student) return <p className="text-muted-foreground py-12 text-center">Aluno não encontrado.</p>;
 
   return (
-    <div className="max-w-3xl mx-auto space-y-5">
-      <div className="flex items-center gap-3">
-        <Button variant="ghost" size="icon" onClick={() => navigate(-1)}><ArrowLeft className="h-5 w-5" /></Button>
-        <div>
+    <div className="mx-auto w-full max-w-5xl space-y-5 px-3 sm:px-4 lg:px-0">
+      <div className="flex items-start gap-3">
+        <Button variant="ghost" size="icon" className="shrink-0" onClick={() => navigate(-1)}><ArrowLeft className="h-5 w-5" /></Button>
+        <div className="min-w-0">
           <p className="text-eyebrow">Visão 360</p>
-          <h1 className="font-display text-2xl text-foreground leading-tight">{student.full_name}</h1>
+          <h1 className="min-w-0 break-words font-display text-2xl leading-tight text-foreground sm:text-3xl">
+            {student.full_name}<AthleticClubStar studentId={student.id} companyId={student.company_id} />
+          </h1>
         </div>
       </div>
-      <WeeklyContactToggle studentId={student.id} initial={student.weekly_contact_enabled} />
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+      <WeeklyContactToggle
+        studentId={student.id}
+        phone={student.whatsapp || student.phone}
+        countryCode={student.country_code}
+      />
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         <StudentTimeline studentId={student.id} />
         <StudentFilesPanel studentId={student.id} companyId={student.company_id} />
       </div>

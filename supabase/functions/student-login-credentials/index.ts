@@ -2,8 +2,21 @@
 // Gera/redefine a credencial de acesso do ALUNO e devolve {email, password} para o professor
 // copiar/enviar (WhatsApp). Funciona tanto para conta nova quanto para aluno já vinculado
 // (nesse caso REDEFINE a senha para um valor conhecido). Autorização por empresa (staff/master).
+import {
+  claimStudentLoginGeneration,
+  completeStudentLoginClaim,
+  issueStudentLoginToken,
+  loadStudentLoginSnapshot,
+  LoginPreflightError,
+  verifyStudentLoginToken,
+} from "../_shared/student-login-credentials.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { assertTenantAccess, HttpError } from "../_shared/tenant-auth.ts";
+import {
+  createStudentAccount,
+  ensureStudentAccountMembership,
+  getLinkedStudentAccount,
+} from "../_shared/student-account-access.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -12,7 +25,14 @@ const corsHeaders = {
 };
 
 const json = (status: number, body: unknown) =>
-  new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+  new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...corsHeaders,
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
+  });
 
 // senha forte, legível e fácil de digitar no celular (sem caracteres ambíguos)
 function generatePassword(): string {
@@ -23,11 +43,16 @@ function generatePassword(): string {
   return core + "@7a"; // garante símbolo + dígito + minúscula → passa em qualquer policy
 }
 
-Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
+export async function handleStudentLoginCredentials(req: Request) {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { headers: corsHeaders });
+  }
+  if (req.method !== "POST") return json(405, { error: "Method not allowed" });
   try {
     const authHeader = req.headers.get("Authorization");
-    if (!authHeader?.startsWith("Bearer ")) return json(401, { error: "Unauthorized" });
+    if (!authHeader?.startsWith("Bearer ")) {
+      return json(401, { error: "Unauthorized" });
+    }
 
     const anonClient = createClient(
       Deno.env.get("SUPABASE_URL")!,
@@ -35,8 +60,12 @@ Deno.serve(async (req) => {
       { global: { headers: { Authorization: authHeader } } },
     );
     const token = authHeader.replace("Bearer ", "");
-    const { data: claimsData, error: claimsError } = await anonClient.auth.getClaims(token);
-    if (claimsError || !claimsData?.claims) return json(401, { error: "Unauthorized" });
+    const { data: claimsData, error: claimsError } = await anonClient.auth
+      .getClaims(token);
+    if (
+      claimsError || !claimsData?.claims ||
+      claimsData.claims.is_anonymous === true
+    ) return json(401, { error: "Unauthorized" });
     const callerId = claimsData.claims.sub as string;
 
     const adminClient = createClient(
@@ -44,86 +73,126 @@ Deno.serve(async (req) => {
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
     );
 
-    const { student_id } = await req.json().catch(() => ({}));
-    if (!student_id) return json(400, { error: "student_id required" });
+    const body = await req.json().catch(() => ({}));
+    const { student_id, company_id, chat_id, remote_jid, preflight_token } =
+      body;
+    if (
+      body.action !== "generate-login-credentials" || !student_id ||
+      !company_id || !preflight_token
+    ) {
+      return json(400, {
+        error: "Confirme a geração do acesso após validar o contato.",
+        code: "student_login_preflight_required",
+      });
+    }
 
     // Autorização por empresa (master ou staff da mesma empresa do aluno)
-    await assertTenantAccess(adminClient, claimsData.claims, { studentId: student_id, requireStaff: true });
-    const { data: callerRoles } = await adminClient.from("user_roles").select("role").eq("user_id", callerId);
+    const tenant = await assertTenantAccess(adminClient, claimsData.claims, {
+      studentId: student_id,
+      companyId: company_id,
+      requireStaff: true,
+    });
+    const { data: callerRoles, error: callerRolesError } = await adminClient
+      .from("user_roles").select("role").eq("user_id", callerId);
+    if (callerRolesError || !Array.isArray(callerRoles)) {
+      return json(503, { error: "Unable to validate staff role" });
+    }
     const roles = (callerRoles || []).map((r: any) => r.role);
-    if (!roles.some((r: string) => ["admin", "master", "coordinator", "trainer"].includes(r))) {
+    if (
+      !roles.some((r: string) =>
+        ["admin", "master", "coordinator", "trainer"].includes(r)
+      )
+    ) {
       return json(403, { error: "Forbidden" });
     }
 
-    const { data: student, error: studentError } = await adminClient
-      .from("students")
-      .select("id, email, full_name, user_id, company_id")
-      .eq("id", student_id)
-      .single();
-    if (studentError || !student) return json(404, { error: "Student not found" });
-    if (!student.email) return json(400, { error: "Aluno precisa ter um email cadastrado" });
-
+    const destination = {
+      companyId: tenant.companyId,
+      studentId: student_id,
+      chatId: chat_id ?? null,
+      remoteJid: remote_jid ?? null,
+    };
+    const snapshot = await loadStudentLoginSnapshot(adminClient, destination);
+    const secret = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+    const state = await verifyStudentLoginToken(
+      preflight_token,
+      snapshot,
+      callerId,
+      secret,
+    );
+    const student = snapshot.student;
+    // Account identity lookups are reads. Do not repair membership or mutate Auth before
+    // durable nonce consumption and a second, fresh destination comparison.
+    const identity = await getLinkedStudentAccount(adminClient, student);
+    const fresh = await loadStudentLoginSnapshot(adminClient, destination);
+    await verifyStudentLoginToken(preflight_token, fresh, callerId, secret);
+    await claimStudentLoginGeneration(adminClient, fresh, state);
     const password = generatePassword();
-    let userId = student.user_id as string | null;
-    let needsLink = false;
-
-    // 1) Se já tem user_id, confirma que a conta de auth ainda existe (pode ser órfã = foi apagada).
-    if (userId) {
-      const { data: got, error: getErr } = await adminClient.auth.admin.getUserById(userId);
-      if (getErr || !got?.user) userId = null; // órfão → re-resolve pelo e-mail
-    }
-
-    // 2) Sem conta válida → acha pelo e-mail (já existe) ou cria.
-    if (!userId) {
-      const { data: list } = await adminClient.auth.admin.listUsers();
-      const existing = list?.users?.find(
-        (u: any) => (u.email || "").toLowerCase() === String(student.email).toLowerCase(),
+    let userId: string;
+    if (identity) {
+      await ensureStudentAccountMembership(adminClient, student, identity);
+      const immediatelyBeforeReset = await loadStudentLoginSnapshot(
+        adminClient,
+        destination,
       );
-      if (existing) {
-        userId = existing.id;
-      } else {
-        const { data: created, error: createError } = await adminClient.auth.admin.createUser({
-          email: student.email,
-          password,
-          email_confirm: true,
-          user_metadata: { full_name: student.full_name },
-        });
-        if (createError || !created?.user) return json(400, { error: createError?.message || "Falha ao criar conta" });
-        userId = created.user.id;
-      }
-      // Guarda contra duplicado: esse login já pertence a OUTRO cadastro?
-      const { data: others } = await adminClient
-        .from("students").select("id").eq("user_id", userId).neq("id", student_id);
-      if (others && others.length) {
-        return json(409, {
-          error: "Este e-mail já tem login vinculado a OUTRO cadastro deste aluno (cadastro duplicado). Use o cadastro principal ou consolide os cadastros.",
+      await verifyStudentLoginToken(
+        preflight_token,
+        immediatelyBeforeReset,
+        callerId,
+        secret,
+      );
+      const { data, error } = await adminClient.auth.admin.updateUserById(
+        identity.userId,
+        { password, email_confirm: true },
+      );
+      if (error || data?.user?.id !== identity.userId) {
+        return json(503, {
+          error: "Nao foi possivel redefinir o acesso do aluno",
         });
       }
-      needsLink = true;
+      userId = identity.userId;
+    } else {
+      userId = await createStudentAccount(adminClient, student, password);
     }
 
-    // 3) Redefine a senha (valor conhecido) na conta resolvida.
-    {
-      const { error } = await adminClient.auth.admin.updateUserById(userId!, { password, email_confirm: true });
-      if (error) return json(400, { error: error.message });
+    const after = await loadStudentLoginSnapshot(adminClient, destination);
+    if (
+      after.contactHash !== fresh.contactHash ||
+      after.student.user_id !== userId
+    ) {
+      throw new LoginPreflightError(
+        "student_login_state_changed_after_generation",
+      );
     }
-
-    // 4) Vincula (se mudou) + papel de aluno + empresa.
-    if (needsLink) {
-      const { error: linkError } = await adminClient.from("students").update({ user_id: userId }).eq("id", student_id);
-      if (linkError) console.error("students link error", linkError);
-    }
-    await adminClient.from("user_roles").upsert({ user_id: userId, role: "student" }, { onConflict: "user_id,role" });
-    if (student.company_id) {
-      await adminClient
-        .from("company_members")
-        .upsert({ user_id: userId, company_id: student.company_id }, { onConflict: "user_id" });
-    }
-
-    return json(200, { email: student.email, password, user_id: userId });
+    await completeStudentLoginClaim(adminClient, after, state);
+    const send = await issueStudentLoginToken(after, callerId, secret, "send");
+    return json(200, {
+      email: student.email,
+      password,
+      user_id: userId,
+      companyId: after.companyId,
+      studentId: after.studentId,
+      chatId: after.chatId,
+      remoteJid: after.remoteJid,
+      stateFingerprint: after.stateHash,
+      loginSendToken: send.token,
+      expiresAt: send.expiresAt,
+    });
   } catch (err) {
+    if (err instanceof LoginPreflightError) {
+      return json(err.status, {
+        error:
+          "O contato ou o pedido de acesso mudou. Valide novamente antes de gerar ou enviar.",
+        code: err.code,
+      });
+    }
     const status = err instanceof HttpError ? (err as HttpError).status : 500;
-    console.error("student-login-credentials error", err);
-    return json(status, { error: (err as Error).message });
+    return json(status, {
+      error: err instanceof HttpError
+        ? err.message
+        : "Nao foi possivel liberar o acesso do aluno",
+    });
   }
-});
+}
+
+if (import.meta.main) Deno.serve(handleStudentLoginCredentials);

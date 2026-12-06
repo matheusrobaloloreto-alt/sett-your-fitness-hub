@@ -1,8 +1,13 @@
+import { atomicRegistration } from '../_shared/atomic-registration.ts';
+import { normalizeWhatsAppPhoneKey } from '../_shared/whatsappIdentity.ts';
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { resolveAnamnesisDurations } from "../_shared/anamnesis-duration.ts";
 import { assertTenantAccess, HttpError, isUuid } from "../_shared/tenant-auth.ts";
-import { preRegistrationResponseDeadline } from "../_shared/pre-registration-confirmation.ts";
+import { requireCompanyFeature } from "../_shared/company-feature-entitlements.ts";
+import { companyOperationTransitionAllowed, type OperationalStage } from "../_shared/company-operation-transitions.ts";
+import { preRegistrationFollowUpNotice } from "../_shared/pre-registration-confirmation.ts";
 import { validatePreRegistrationSubmission } from "../_shared/pre-registration-validation.ts";
+import { loadPublishedForm, prepareVersionedPreRegistration, type FormReadClient } from "../_shared/published-forms.ts";
 import { countryAwareFiscalFields, fiscalRegistrationValidation, normalizeCountryCode, normalizeFiscalDocument, supportsAsaasBilling } from "../_shared/fiscal-registration.ts";
 import {
   buildPreRegistrationConfirmationMessage,
@@ -61,15 +66,20 @@ async function resolveCompany(slug: string | null) {
   return data;
 }
 
-async function resolveCompanyById(companyId: unknown) {
-  if (!isUuid(companyId)) return null;
-  const { data } = await supabase
-    .from("companies")
-    .select("id, name, slug")
-    .eq("id", companyId)
-    .eq("is_active", true)
-    .maybeSingle();
-  return data;
+async function resolvePreRegistrationCompany(body: Record<string, unknown>) {
+  const slug = cleanText(body.slug);
+  if (!slug) throw new HttpError(422, "Informe o link público da empresa.");
+
+  const company = await resolveCompany(slug);
+  if (!company) throw new HttpError(400, "Empresa inválida.");
+
+  // O slug público é a fonte de tenant. companyId, quando presente, só protege
+  // contra um cliente com contexto inconsistente; nunca decide o tenant.
+  if (body.companyId != null && cleanText(body.companyId) !== company.id) {
+    throw new HttpError(400, "Empresa inconsistente com o link público.");
+  }
+
+  return company;
 }
 
 async function getBranding(companyId: string) {
@@ -233,6 +243,7 @@ async function requireStaff(req: Request, studentId: unknown) {
   const roleError = roles.find((result) => result.error)?.error;
   if (roleError) throw new HttpError(503, `Falha ao validar função: ${roleError.message}`);
   if (!roles.some((result) => result.data === true)) throw new HttpError(403, "Forbidden");
+  await requireCompanyFeature(supabase, tenant.companyId, "hasRegistration");
   return tenant;
 }
 
@@ -261,15 +272,17 @@ async function requireCompanyStaff(req: Request, companyId: unknown) {
   const roleError = roleResults.find((result) => result.error)?.error;
   if (roleError) throw new HttpError(503, `Falha ao validar função: ${roleError.message}`);
   if (!roleResults.some((result) => result.data === true)) throw new HttpError(403, "Forbidden");
+  await requireCompanyFeature(supabase, tenant.companyId, "hasRegistration");
   return { userId, companyId: tenant.companyId };
 }
 
 async function preRegister(body: Record<string, unknown>) {
   const whatsappConfirmed = body.whatsappConfirmed === true;
   if (!whatsappConfirmed) throw new HttpError(422, "Confirme o número de WhatsApp antes de enviar o pré-cadastro.");
-  const validated = validatePreRegistrationSubmission(body);
-  const company = await resolveCompanyById(body.companyId) || await resolveCompany(cleanText(body.slug) || null);
-  if (!company) throw new HttpError(400, "Empresa inválida.");
+  const company = await resolvePreRegistrationCompany(body);
+  await requireCompanyFeature(supabase, company.id, "hasRegistration");
+  const versioned = await prepareVersionedPreRegistration(supabase as unknown as FormReadClient, company.id, body);
+  const validated = validatePreRegistrationSubmission(versioned?.legacyBody ?? body, versioned?.customFields ?? []);
   const { fullName, phone, budgetRange, preferredContactPeriod, answers } = validated;
 
   const submittedAt = new Date().toISOString();
@@ -281,7 +294,7 @@ async function preRegister(body: Record<string, unknown>) {
     stage: "interested",
     budget_range: budgetRange,
     preferred_contact_period: preferredContactPeriod,
-    pre_registration_answers: answers,
+    pre_registration_answers: versioned ? { ...answers, __form: versioned.snapshot } : answers,
     submitted_at: submittedAt,
     updated_at: submittedAt,
   };
@@ -306,7 +319,7 @@ async function preRegister(body: Record<string, unknown>) {
     leadId = created.data.id;
   }
 
-  const deadline = preRegistrationResponseDeadline();
+  const followUpNotice = preRegistrationFollowUpNotice();
   const confirmation = await sendPreRegistrationConfirmation({
     admin: supabase,
     leadId,
@@ -314,12 +327,12 @@ async function preRegister(body: Record<string, unknown>) {
     fullName,
     phone: cleanText(body.whatsapp) || phone,
     countryCode: /^\+(?!55)/.test(cleanText(body.whatsapp)) ? "INTL" : "BR",
-    text: buildPreRegistrationConfirmationMessage(fullName, deadline),
+    text: buildPreRegistrationConfirmationMessage(fullName, followUpNotice),
   });
   return {
     leadId,
     firstName: fullName.split(/\s+/)[0],
-    deadline,
+    followUpNotice,
     confirmationMessageSent: confirmation.sent,
   };
 }
@@ -338,10 +351,9 @@ async function preRegisterCanary(req: Request, body: Record<string, unknown>) {
     throw new HttpError(422, "Confirme o número de WhatsApp antes de validar o pré-cadastro.");
   }
   const validated = validatePreRegistrationSubmission(body);
-  const company = await resolveCompanyById(body.companyId) || await resolveCompany(cleanText(body.slug) || null);
-  if (!company) throw new HttpError(400, "Empresa inválida.");
-  const deadline = preRegistrationResponseDeadline();
-  const message = buildPreRegistrationConfirmationMessage(validated.fullName, deadline);
+  const company = await resolvePreRegistrationCompany(body);
+  const followUpNotice = preRegistrationFollowUpNotice();
+  const message = buildPreRegistrationConfirmationMessage(validated.fullName, followUpNotice);
   return {
     valid: true,
     environment: "staging",
@@ -359,8 +371,15 @@ async function loadLeadForStaff(req: Request, leadId: unknown) {
   return { lead, tenant };
 }
 
+async function requireOperationalTransition(companyId: string, source: unknown, target: OperationalStage, status?: unknown) {
+  if (!await companyOperationTransitionAllowed(supabase, companyId, source, target, status)) {
+    throw new HttpError(403, 'Transição operacional indisponível.');
+  }
+}
+
 async function markLeadContacted(req: Request, leadId: unknown, outcome: unknown = "in_conversation") {
   const { lead, tenant } = await loadLeadForStaff(req, leadId);
+  await requireOperationalTransition(tenant.companyId, lead.stage, 'contacted');
   const contactOutcome = cleanText(outcome) || "in_conversation";
   if (!["in_conversation", "no_response", "follow_up", "qualified", "not_fit"].includes(contactOutcome)) {
     throw new HttpError(422, "Classificação de contato inválida.");
@@ -507,77 +526,27 @@ function anamnesisFromLead(lead: Record<string, unknown>, studentId: string) {
   };
 }
 
-async function convertLeadToFiscal(req: Request, leadId: unknown) {
+async function convertLeadToFiscal(req: Request, leadId: unknown, phoneCountry: unknown, phoneFormat: unknown, confirmedPhone: unknown) {
   const { lead, tenant } = await loadLeadForStaff(req, leadId);
-  let studentId = lead.converted_to_student_id as string | null;
-  if (!studentId) {
-    const phone = onlyDigits(lead.phone);
-    const { data: matchingStudent } = await supabase.from("students")
-      .select("id")
-      .eq("company_id", tenant.companyId)
-      .or(`phone.eq.${phone},whatsapp.eq.${phone}`)
-      .limit(1)
-      .maybeSingle();
-    studentId = matchingStudent?.id || null;
-    if (!studentId) {
-      const created = await supabase.from("students").insert({
-        company_id: tenant.companyId,
-        full_name: lead.full_name,
-        phone,
-        whatsapp: phone,
-        status: "interested",
-        sales_stage: "fiscal_registration_pending",
-      }).select("id").single();
-      if (created.error || !created.data) throw new HttpError(500, `Falha ao iniciar cadastro fiscal: ${created.error?.message || "erro desconhecido"}`);
-      studentId = created.data.id;
-    }
-    if (!studentId) throw new HttpError(500, "Falha ao identificar o aluno.");
-    const answers = lead.pre_registration_answers && typeof lead.pre_registration_answers === "object"
-      ? lead.pre_registration_answers as Record<string, unknown>
-      : {};
-    const demographics: Record<string, unknown> = {};
-    const gender = cleanText(answers.gender).toUpperCase();
-    if (["M", "F"].includes(gender)) demographics.gender = gender;
-    const weightKg = numberOrNull(answers.weight_kg);
-    const heightCm = numberOrNull(answers.height_cm);
-    if (weightKg != null) demographics.weight_kg = weightKg;
-    if (heightCm != null) demographics.height_cm = heightCm;
-    if (Object.keys(demographics).length) {
-      const demographicUpdate = await supabase.from("students")
-        .update(demographics)
-        .eq("id", studentId)
-        .eq("company_id", tenant.companyId);
-      if (demographicUpdate.error) {
-        throw new HttpError(500, `Falha ao integrar dados físicos: ${demographicUpdate.error.message}`);
-      }
-    }
-    const anamnesis = await supabase.from("student_anamneses")
-      .upsert(anamnesisFromLead(lead, studentId), { onConflict: "student_id" });
-    if (anamnesis.error) throw new HttpError(500, `Falha ao integrar pré-cadastro: ${anamnesis.error.message}`);
-  }
-  if (!studentId) throw new HttpError(500, "Falha ao identificar o aluno.");
-
-  const now = new Date().toISOString();
-  const leadUpdate = await supabase.from("leads").update({
-    stage: "fiscal_registration",
-    contact_outcome: "qualified",
-    converted_to_student_id: studentId,
-    fiscal_invited_at: now,
-    updated_at: now,
-  }).eq("id", lead.id).eq("company_id", tenant.companyId);
-  if (leadUpdate.error) throw new HttpError(500, `Falha ao avançar interessado: ${leadUpdate.error.message}`);
-
-  // Conversion only prepares the fiscal registration. Sending is a separate,
-  // explicit action so a Kanban move or profile open can never contact a lead.
-  const registration = await createRegistrationLink(req, studentId);
-  const registrationUrl = `${APP_URL}/cadastro-fiscal/${registration.token}`;
+  const answers = lead.pre_registration_answers && typeof lead.pre_registration_answers === 'object'
+    ? lead.pre_registration_answers as Record<string, unknown> : {};
+  const demographics: Record<string, unknown> = {};
+  const gender = cleanText(answers.gender).toUpperCase();
+  if (['M', 'F'].includes(gender)) demographics.gender = gender;
+  const weight = numberOrNull(answers.weight_kg), height = numberOrNull(answers.height_cm);
+  if (weight !== null) demographics.weight_kg = weight;
+  if (height !== null) demographics.height_cm = height;
+  // Authenticated actor and captured lead version are rechecked inside one SQL
+  // transaction; no student/anamnesis/link/stage writes happen over separate HTTP calls.
+  const result = await atomicRegistration(supabase, 'convert_lead_to_fiscal_atomic', {
+    _lead_id: lead.id, _actor_id: tenant.userId, _expected_updated_at: lead.updated_at,
+    _anamnesis: anamnesisFromLead(lead, lead.id), _demographics: demographics,
+    _phone_country: cleanText(phoneCountry).toUpperCase(), _phone_format: cleanText(phoneFormat), _confirmed_phone: cleanText(confirmedPhone),
+  }, tenant.companyId);
   return {
-    leadId: lead.id,
-    studentId,
-    token: registration.token,
-    expiresAt: registration.expires_at,
-    registrationUrl,
-    messageSent: false,
+    leadId: result.leadId, studentId: result.studentId, token: result.token,
+    expiresAt: result.expires_at, registrationUrl: `${APP_URL}/cadastro-fiscal/${result.token}`,
+    messageSent: false, phoneDigits: result.confirmedPhone,
   };
 }
 
@@ -589,7 +558,7 @@ type RegistrationLink = {
   completed_at: string | null;
 };
 
-async function resolveRegistrationToken(token: unknown): Promise<RegistrationLink> {
+async function resolveRegistrationToken(token: unknown, recordUsage = true): Promise<RegistrationLink> {
   if (!isUuid(token)) throw new HttpError(404, "Link de cadastro inválido.");
   const { data, error } = await supabase
     .from("public_registration_links")
@@ -604,62 +573,19 @@ async function resolveRegistrationToken(token: unknown): Promise<RegistrationLin
   if (data.completed_at) {
     throw new HttpError(410, "Este cadastro já foi concluído. Solicite um novo link para alterar os dados.");
   }
-  await supabase.from("public_registration_links")
-    .update({ last_used_at: new Date().toISOString() })
-    .eq("id", data.id);
+  if (recordUsage) {
+    await supabase.from("public_registration_links")
+      .update({ last_used_at: new Date().toISOString() })
+      .eq("id", data.id);
+  }
   return data;
 }
 
 async function createRegistrationLink(req: Request, studentId: unknown) {
   const tenant = await requireStaff(req, studentId);
-  const { data: student, error: studentError } = await supabase
-    .from("students")
-    .select("id, full_name, status, sales_stage, phone, whatsapp, country_code")
-    .eq("id", studentId)
-    .eq("company_id", tenant.companyId)
-    .maybeSingle();
-  if (studentError) throw new HttpError(500, `Falha ao carregar interessado: ${studentError.message}`);
-  if (!student) throw new HttpError(404, "Interessado não encontrado.");
-
-  const now = new Date().toISOString();
-  const { data: existing, error: existingError } = await supabase
-    .from("public_registration_links")
-    .select("id, token, company_id, expires_at")
-    .eq("student_id", student.id)
-    .eq("company_id", tenant.companyId)
-    .is("revoked_at", null)
-    .is("completed_at", null)
-    .gt("expires_at", now)
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (existingError) throw new HttpError(500, `Falha ao consultar link: ${existingError.message}`);
-
-  let link = existing;
-  if (!link) {
-    const created = await supabase.from("public_registration_links").insert({
-      student_id: student.id,
-      company_id: tenant.companyId,
-      created_by: tenant.userId,
-    }).select("id, token, company_id, expires_at").single();
-    if (created.error || !created.data) {
-      throw new HttpError(500, `Falha ao criar link: ${created.error?.message || "erro desconhecido"}`);
-    }
-    link = created.data;
-  }
-
-  const activeStudent = ["active", "awaiting_renewal"].includes(student.status || "");
-  const update: Record<string, unknown> = activeStudent
-    ? {}
-    : { sales_stage: "fiscal_registration_pending", status: "interested" };
-  if (Object.keys(update).length === 0) return { ...link, student };
-  const { error: updateError } = await supabase.from("students")
-    .update(update)
-    .eq("id", student.id)
-    .eq("company_id", tenant.companyId);
-  if (updateError) throw new HttpError(500, `Falha ao atualizar interessado: ${updateError.message}`);
-
-  return { ...link, student };
+  return await atomicRegistration(supabase, 'prepare_registration_link_atomic', {
+    _student_id: studentId, _actor_id: tenant.userId,
+  }, tenant.companyId);
 }
 
 async function sendRegistrationLink(req: Request, studentId: unknown, attemptId?: unknown) {
@@ -685,6 +611,7 @@ async function sendRegistrationLink(req: Request, studentId: unknown, attemptId?
     phone: phoneCandidates[0] || null,
     countryCode: student.country_code,
     text: buildFiscalRegistrationMessage(student.full_name, registrationUrl),
+    templateValues: { link: registrationUrl },
     eventType: "fiscal_registration_link_sent",
     eventKey: `fiscal_registration_link_sent:${eventAttempt}`,
     payload: {
@@ -707,6 +634,7 @@ async function createPaymentLink(studentId: string, companyId: string) {
     .select("id, token, expires_at")
     .eq("student_id", studentId)
     .eq("company_id", companyId)
+    .is("renewal_of_enrollment_id", null)
     .is("revoked_at", null)
     .gt("expires_at", now)
     .order("created_at", { ascending: false })
@@ -729,6 +657,42 @@ const allowedStudentFields = [
   "neighborhood", "city", "state", "whatsapp", "country_code",
 ] as const;
 
+// Use the shared phase-one equivalence rules, with explicit country context.
+// Neither a second input nor the fiscal country may silently choose a recipient.
+function registrationContact(student: Record<string, unknown>) {
+  const country = normalizeCountryCode(student.country_code);
+  if (!country) throw new HttpError(422, "Informe um país válido para o contato.");
+  const key = (value: unknown): string | null => {
+    const raw = cleanText(value);
+    if (!raw) return null;
+    if (raw.includes("@")) throw new HttpError(422, "Informe um telefone de contato válido.");
+    const digits = onlyDigits(raw);
+    if (country === "BR") {
+      const local = normalizeWhatsAppPhoneKey(raw);
+      if (!local || !/^[1-9][0-9]{9,10}$/.test(local)
+        || (local.length === 11 && local[2] !== "9")
+        || (raw.startsWith("+") && !digits.startsWith("55"))) {
+        throw new HttpError(422, "Informe um WhatsApp brasileiro válido.");
+      }
+      return `55${local}`;
+    }
+    // Non-BR inputs are fully qualified digits, as in the existing fiscal
+    // contract. Preserve them; never infer a calling code or truncate to BR.
+    if (!/^[1-9][0-9]{7,14}$/.test(digits)) throw new HttpError(422, "Informe um contato internacional válido.");
+    const normalized = normalizeWhatsAppPhoneKey(`+${digits}`);
+    if (!normalized) throw new HttpError(422, "Informe um contato internacional válido.");
+    return digits.startsWith("55") && (digits.length === 12 || digits.length === 13)
+      ? `55${normalized}` : normalized;
+  };
+  const phone = key(student.phone);
+  const whatsapp = key(student.whatsapp);
+  if (phone && whatsapp && phone !== whatsapp) {
+    throw new HttpError(422, "Os telefones informados são distintos. Confirme um único contato.");
+  }
+  if (!phone && !whatsapp) throw new HttpError(422, "Informe o contato de WhatsApp.");
+  return phone || whatsapp!;
+}
+
 function fiscalPayload(student: Record<string, unknown>) {
   const payload: Record<string, unknown> = {};
   for (const key of allowedStudentFields) {
@@ -736,8 +700,9 @@ function fiscalPayload(student: Record<string, unknown>) {
   }
   payload.email = normalizeEmail(student.email);
   Object.assign(payload, countryAwareFiscalFields(student));
-  payload.whatsapp = onlyDigits(student.whatsapp || student.phone);
-  payload.phone = onlyDigits(student.phone || student.whatsapp);
+  const contact = registrationContact(student);
+  payload.whatsapp = contact;
+  payload.phone = contact;
   return payload;
 }
 
@@ -757,35 +722,92 @@ function billingPayloadForRegistration(student: Record<string, unknown>, fallbac
 }
 
 async function completeFiscalRegistration(link: RegistrationLink, studentInput: Record<string, unknown>) {
-  const missing = fiscalRegistrationValidation(studentInput);
-  if (missing.length) throw new HttpError(422, `Complete os dados fiscais: ${missing.join(", ")}.`);
-
   const { data: currentStudent, error: studentError } = await supabase.from("students")
-    .select("id, full_name, status, whatsapp, phone, country_code")
+    .select("id, full_name, status, whatsapp, phone, country_code, updated_at")
     .eq("id", link.student_id)
     .eq("company_id", link.company_id)
     .maybeSingle();
   if (studentError) throw new HttpError(500, `Falha ao carregar cadastro: ${studentError.message}`);
   if (!currentStudent) throw new HttpError(404, "Cadastro não encontrado.");
+  if (typeof currentStudent.updated_at !== "string" || !currentStudent.updated_at) {
+    throw new HttpError(503, "Não foi possível verificar a versão do cadastro. Tente novamente.");
+  }
+
+  // The token binds the profile, not a browser's old contact snapshot. Staff
+  // edits made BEFORE this request must not be overwritten by a fresh read-CAS.
+  let contactInput = studentInput;
+  if (cleanText(currentStudent.phone) || cleanText(currentStudent.whatsapp)) {
+    let officialContact: string;
+    try {
+      officialContact = registrationContact(currentStudent);
+    } catch {
+      throw new HttpError(409, "O contato oficial precisa de revisão pela equipe antes de concluir o cadastro.");
+    }
+    const officialCountry = normalizeCountryCode(currentStudent.country_code);
+    contactInput = { ...studentInput, country_code: officialCountry };
+    let incomingContact: string;
+    try {
+      incomingContact = registrationContact(contactInput);
+    } catch (contactError) {
+      // A valid old international contact may be invalid under the corrected
+      // official country. That is a stale-contact conflict, not permission to
+      // reinterpret it as a new official recipient.
+      let oldClientContact: string | null = null;
+      try { oldClientContact = registrationContact(studentInput); } catch { /* invalid direct input */ }
+      if (oldClientContact && oldClientContact !== officialContact) {
+        throw new HttpError(409, "O contato oficial mudou. Solicite à equipe a atualização dos dados antes de continuar.");
+      }
+      throw contactError;
+    }
+    if (incomingContact !== officialContact) {
+      throw new HttpError(409, "O contato oficial mudou. Solicite à equipe a atualização dos dados antes de continuar.");
+    }
+  }
+  const normalizedInput = { ...contactInput, ...fiscalPayload(contactInput) };
+  const missing = fiscalRegistrationValidation(normalizedInput);
+  if (missing.length) throw new HttpError(422, `Complete os dados fiscais: ${missing.join(", ")}.`);
 
   const completedAt = new Date().toISOString();
   const activeStudent = ["active", "awaiting_renewal"].includes(currentStudent.status || "");
   const payload: Record<string, unknown> = {
-    ...fiscalPayload(studentInput),
-    ...billingPayloadForRegistration(studentInput, currentStudent.full_name),
+    ...fiscalPayload(normalizedInput),
+    ...billingPayloadForRegistration(normalizedInput, currentStudent.full_name),
     status: activeStudent ? currentStudent.status : "pending",
     sales_stage: activeStudent ? "active" : "payment_pending",
     fiscal_completed_at: completedAt,
   };
-  const { error: updateError } = await supabase.from("students")
+  // The canonical-contact trigger guards direct writers. This public token
+  // flow must not impersonate a staff actor to use the authenticated editor RPC.
+  const { data: savedStudent, error: updateError } = await supabase.from("students")
     .update(payload)
     .eq("id", currentStudent.id)
-    .eq("company_id", link.company_id);
-  if (updateError) throw new HttpError(500, `Falha ao salvar cadastro: ${updateError.message}`);
+    .eq("company_id", link.company_id)
+    .eq("updated_at", currentStudent.updated_at)
+    .select("id, company_id, phone, whatsapp, country_code")
+    .maybeSingle();
+  if (updateError) throw new HttpError(updateError.code === "PT409" ? 409 : 503, "Não foi possível confirmar a atualização do cadastro. Recarregue e tente novamente.");
+  if (!savedStudent) throw new HttpError(409, "O cadastro foi alterado. Recarregue antes de continuar.");
+  if (savedStudent.id !== currentStudent.id || savedStudent.company_id !== link.company_id
+    || savedStudent.phone !== payload.phone || savedStudent.whatsapp !== payload.whatsapp
+    || savedStudent.country_code !== payload.country_code) {
+    throw new HttpError(503, "A atualização do contato não foi confirmada. Recarregue antes de continuar.");
+  }
 
-  await supabase.from("public_registration_links")
-    .update({ completed_at: link.completed_at || completedAt })
-    .eq("id", link.id);
+  const { data: completedLink, error: linkError } = await supabase.from("public_registration_links")
+    .update({ completed_at: completedAt, last_used_at: completedAt })
+    .eq("id", link.id)
+    .eq("student_id", currentStudent.id)
+    .eq("company_id", link.company_id)
+    .is("completed_at", null)
+    .is("revoked_at", null)
+    .gt("expires_at", completedAt)
+    .select("id, student_id, company_id, completed_at")
+    .maybeSingle();
+  if (linkError) throw new HttpError(503, "Não foi possível confirmar a conclusão do cadastro. Tente novamente.");
+  if (!completedLink || completedLink.id !== link.id || completedLink.student_id !== currentStudent.id
+    || completedLink.company_id !== link.company_id || Date.parse(completedLink.completed_at ?? "") !== Date.parse(completedAt)) {
+    throw new HttpError(409, "O link de cadastro mudou ou expirou. Solicite um novo link.");
+  }
 
   const paymentLink = await createPaymentLink(currentStudent.id, link.company_id);
   const paymentUrl = `${APP_URL}/pagamento/${paymentLink.token}`;
@@ -798,6 +820,7 @@ async function completeFiscalRegistration(link: RegistrationLink, studentInput: 
     phone,
     countryCode: String(payload.country_code || currentStudent.country_code || "BR"),
     text: buildPaymentLinkMessage(currentStudent.full_name, paymentUrl),
+    templateValues: { link: paymentUrl },
     eventType: "payment_link_sent",
     eventKey: `payment_link_sent:${paymentLink.id}`,
     payload: { payment_link_id: paymentLink.id },
@@ -812,53 +835,6 @@ async function completeFiscalRegistration(link: RegistrationLink, studentInput: 
     paymentToken: paymentLink.token,
     paymentUrl,
     paymentMessageSent: sendResult.sent,
-  };
-}
-
-async function legacyRegistration(companyId: string, student: Record<string, unknown>) {
-  if (!isUuid(companyId) || !cleanText(student.full_name)) {
-    throw new HttpError(400, "Dados obrigatórios ausentes.");
-  }
-  const { data: company } = await supabase.from("companies")
-    .select("id").eq("id", companyId).eq("is_active", true).maybeSingle();
-  if (!company) throw new HttpError(400, "Empresa inválida.");
-  const missing = fiscalRegistrationValidation(student);
-  if (missing.length) throw new HttpError(422, `Complete os dados fiscais: ${missing.join(", ")}.`);
-
-  const payload = {
-    ...fiscalPayload(student),
-    ...billingPayloadForRegistration(student, student.full_name),
-    full_name: cleanText(student.full_name),
-    company_id: companyId,
-    status: "pending",
-    sales_stage: "payment_pending",
-    fiscal_completed_at: new Date().toISOString(),
-  };
-  const existing = await findExistingStudent(companyId, payload);
-  let studentId = existing?.id as string | undefined;
-  if (studentId) {
-    const keepActive = ["active", "awaiting_renewal"].includes(existing?.status || "");
-    const { error } = await supabase.from("students").update({
-      ...payload,
-      status: keepActive ? existing?.status : "pending",
-    }).eq("id", studentId).eq("company_id", companyId);
-    if (error) throw new HttpError(500, `Falha ao atualizar cadastro: ${error.message}`);
-  } else {
-    const created = await supabase.from("students").insert(payload).select("id").single();
-    if (created.error || !created.data) {
-      const status = created.error?.code === "23505" ? 409 : 400;
-      throw new HttpError(status, created.error?.message || "Falha ao cadastrar.");
-    }
-    studentId = created.data.id;
-  }
-  if (!studentId) throw new HttpError(500, "Falha ao identificar o cadastro criado.");
-  const paymentLink = await createPaymentLink(studentId, companyId);
-  return {
-    studentId,
-    existing: !!existing,
-    paymentToken: paymentLink.token,
-    paymentUrl: `${APP_URL}/pagamento/${paymentLink.token}`,
-    paymentMessageSent: false,
   };
 }
 
@@ -891,7 +867,7 @@ Deno.serve(async (req) => {
     }
 
     if (action === "convert-lead") {
-      return json(await convertLeadToFiscal(req, body.leadId));
+      return json(await convertLeadToFiscal(req, body.leadId, body.phoneCountry, body.phoneFormat, body.confirmedPhone));
     }
 
     if (action === "context") {
@@ -913,16 +889,14 @@ Deno.serve(async (req) => {
 
       const company = await resolveCompany(body.slug ?? null);
       if (!company) throw new HttpError(404, "Empresa não encontrada.");
-      return json({ mode: "public", company, branding: await getBranding(company.id) });
+      return json({ mode: "public", company, branding: await getBranding(company.id),
+        form_definition: await loadPublishedForm(supabase as unknown as FormReadClient, company.id, 'pre_registration') });
     }
 
     if (action === "complete") {
-      const link = await resolveRegistrationToken(body.token);
+      // No token-use write before the official-contact and fiscal preflight.
+      const link = await resolveRegistrationToken(body.token, false);
       return json(await completeFiscalRegistration(link, body.student || {}));
-    }
-
-    if (action === "register") {
-      return json(await legacyRegistration(body.companyId, body.student || {}));
     }
 
     return json({ error: "Ação inválida" }, 400);

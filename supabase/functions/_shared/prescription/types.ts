@@ -14,6 +14,7 @@ export type ValidationSource =
 export interface ExerciseTarget {
   muscle_group: string;
   role?: string | null;
+  is_primary?: boolean | null;
   volume_percentage?: number | null;
 }
 
@@ -22,6 +23,7 @@ export interface ExerciseCatalogEntry {
   name: string;
   description?: string | null;
   muscle_group?: string | null;
+  categories?: string[];
   difficulty?: string | null;
   equipment?: string | null;
   contraindications?: string[];
@@ -34,6 +36,9 @@ export interface ExerciseCatalogEntry {
 }
 
 export interface PrescriptionInput {
+  companyPolicy?: import('../company-product-settings.ts').CompanyProductSettings['prescription'];
+  sessionDurationMinutes?: number;
+  availableDays?: number[];
   studentName?: unknown;
   objective?: PrescriptionObjective;
   fitnessLevel?: FitnessLevel;
@@ -99,6 +104,7 @@ export interface TrainingExercise {
   exercise_name: string;
   library_exercise_name: string;
   muscle_group: string;
+  categories?: string[];
   equipment?: string | null;
   /** Multi-group contribution used by the volume engine. */
   targets?: ExerciseTarget[];
@@ -215,12 +221,17 @@ export interface TrainingProgram {
     structured_days: number;
     split: string;
     library_only: true;
+    catalog_scope: "company_and_global";
     method_policy_version: "sett-strength-methods-v1";
     set_type_policy_version: "sett-set-types-WNF-v1";
     sequence_number?: number;
     total_cycles?: number | null;
     sequence_phase?: string;
     previous_plan_used?: boolean;
+    previous_metrics_reused?: number;
+    company_policy?: import('../company-product-settings.ts').CompanyProductSettings['prescription'];
+    company_policy_precedence?: string;
+    clinical_context?: Pick<PrescriptionInput, 'restrictions' | 'injuries' | 'painReports' | 'painEva' | 'assessmentContext' | 'anamneseContext' | 'prescriptionIntegration' | 'techniqueBreakdown'>;
   };
   cycle_name: string;
   objective: string;
@@ -245,6 +256,7 @@ export interface TrainingProgram {
   workouts: TrainingWorkout[];
   library_policy: {
     only_library_exercises: true;
+    catalog_scope: "company_and_global";
     catalog_count: number;
     gaps: string[];
     validation?: unknown;

@@ -1,8 +1,9 @@
 export const MAX_OUTBOUND_WHATSAPP_MEDIA_BYTES = 512 * 1024 * 1024;
 export const INLINE_OUTBOUND_VIDEO_MAX_BYTES = 64 * 1024 * 1024;
+export const MAX_OUTBOUND_WHATSAPP_STICKER_BYTES = 1024 * 1024;
 
-export type OutboundWhatsAppMediaSource = "chat-upload" | "student-upload";
-export type OutboundWhatsAppMediaType = "image" | "video" | "audio" | "document";
+export type OutboundWhatsAppMediaSource = "chat-upload" | "student-upload" | "template-upload";
+export type OutboundWhatsAppMediaType = "image" | "video" | "audio" | "document" | "sticker";
 
 type OutboundWhatsAppMediaInput = {
   source: OutboundWhatsAppMediaSource;
@@ -11,6 +12,8 @@ type OutboundWhatsAppMediaInput = {
   companyId: string;
   chatId: string | null;
   studentId: string | null;
+  templateId?: string | null;
+  templateAttachmentPaths?: string[];
   claimedMimeType: string | null;
   objectMimeType: string | null;
   objectSize: number | null;
@@ -78,6 +81,14 @@ export function validateOutboundWhatsAppMedia(
       return { ok: false, code: "whatsapp_media_invalid_reference" };
     }
     expectedPrefix = `${input.companyId}/${input.studentId}/`;
+  } else if (input.source === "template-upload") {
+    if (input.bucket !== "whatsapp-media" || !input.templateId || !input.chatId) {
+      return { ok: false, code: "whatsapp_media_invalid_reference" };
+    }
+    expectedPrefix = `${input.companyId}/templates/${input.templateId}/`;
+    if (!input.templateAttachmentPaths?.includes(input.path)) {
+      return { ok: false, code: "whatsapp_media_scope_mismatch" };
+    }
   } else {
     return { ok: false, code: "whatsapp_media_invalid_reference" };
   }
@@ -116,6 +127,12 @@ export function resolveOutboundWhatsAppMediaType(input: {
   | { ok: false; code: "whatsapp_media_delivery_type_mismatch" } {
   const mimeType = normalizeMimeType(input.mimeType);
   const requested = String(input.requestedMediaType || "").trim().toLowerCase();
+  if (requested === "sticker") {
+    if (mimeType !== "image/webp" || input.size > MAX_OUTBOUND_WHATSAPP_STICKER_BYTES) {
+      return { ok: false, code: "whatsapp_media_delivery_type_mismatch" };
+    }
+    return { ok: true, mediaType: "sticker" };
+  }
   let expected: OutboundWhatsAppMediaType;
 
   if (mimeType.startsWith("image/")) expected = "image";

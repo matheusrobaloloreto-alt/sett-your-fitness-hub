@@ -1,4 +1,8 @@
+import { dispatchConfiguredMessageSequence } from "./message-sequence.ts";
 import { normalizeWhatsAppPhoneKey } from "./whatsappIdentity.ts";
+import { DEFAULT_COMPANY_PRODUCT_SETTINGS, readCompanyProductSettings, type WhatsAppEvent } from "./company-product-settings.ts";
+import { eventMessage, eventMessageSequence, messageValues } from "./communication-policy.ts";
+import { requireCompanyFeature, type FeatureEntitlementClient } from "./company-feature-entitlements.ts";
 
 type SupabaseAdmin = {
   from: (table: string) => any;
@@ -41,26 +45,29 @@ export function buildPaymentLinkMessage(fullName: string, paymentUrl: string): s
   return `Oi, ${firstName(fullName)}! Seu cadastro foi concluído. Agora escolha seu plano e faça o pagamento com segurança pelo Asaas: ${paymentUrl}`;
 }
 
+const ASSESSMENT_BUSINESS_DAYS = 2;
+
 export function buildFiscalRegistrationMessage(fullName: string, registrationUrl: string): string {
   return [
-    `Oi, ${firstName(fullName)}! Vamos seguir com seu cadastro na BN Performance Training.`,
+    `Oi, ${firstName(fullName)}! Vamos seguir com seu cadastro com a nossa equipe.`,
     `Neste link você completa os dados fiscais necessários para a nota e escolhe seu plano: ${registrationUrl}`,
-    "Depois, o pagamento é feito com segurança pelo Pix do Asaas. Assim que ele confirmar, você recebe as instruções da Avaliação de Movimento e o prazo para avaliação e início do treino é de até 5 dias úteis.",
+    "O pagamento é feito com segurança pelo Pix do Asaas. Após o pagamento ser confirmado, você recebe as instruções da avaliação de movimento.",
+    `Após o recebimento do material completo, a equipe tem até ${ASSESSMENT_BUSINESS_DAYS} dias úteis para concluir a avaliação. O prazo da primeira prescrição também começa a contar a partir desse recebimento.`,
   ].join("\n\n");
 }
 
-export function buildPreRegistrationConfirmationMessage(fullName: string, deadline: string): string {
+export function buildPreRegistrationConfirmationMessage(fullName: string, followUpNotice: string): string {
   return [
-    `Oi, ${firstName(fullName)}! Recebemos seu pré-cadastro na BN Performance Training.`,
-    `${deadline} Nossa equipe entrará em contato por este WhatsApp para conversar sobre sua Avaliação de Movimento e ajudar a escolher o plano ideal para o seu objetivo.`,
-    "Até daqui a pouco!",
+    `Oi, ${firstName(fullName)}! Recebemos seu pré-cadastro.`,
+    "Estamos com uma procura alta neste momento.",
+    followUpNotice,
   ].join("\n\n");
 }
 
 export function buildAssessmentOnboardingMessage(args: {
   fullName: string;
-  dueDate: string;
   hasAnamnesis: boolean;
+  firstPrescriptionBusinessDays: number;
 }): string {
   const anamnesisLine = args.hasAnamnesis
     ? "Sua anamnese já está registrada, então você não precisa responder novamente."
@@ -69,7 +76,7 @@ export function buildAssessmentOnboardingMessage(args: {
     `Oi, ${firstName(args.fullName)}! Pagamento confirmado e seu plano já está ativo.`,
     anamnesisLine,
     "O próximo passo é a avaliação de movimento. A equipe vai enviar as instruções e acompanhar seu envio por aqui.",
-    `O prazo para concluir a avaliação e liberar o início do treino é de até 5 dias úteis, com previsão até ${args.dueDate}.`,
+    `Após o recebimento do material completo, a equipe tem até ${ASSESSMENT_BUSINESS_DAYS} dias úteis para concluir a avaliação de movimento e até ${Math.max(ASSESSMENT_BUSINESS_DAYS, args.firstPrescriptionBusinessDays)} dias úteis para entregar a primeira prescrição de treino.`,
   ].join("\n\n");
 }
 
@@ -156,15 +163,37 @@ export async function sendFunnelWhatsAppMessage(args: {
   fullName: string;
   phone: string | null;
   countryCode?: string | null;
-  text: string;
   eventType: string;
   eventKey: string;
   payload?: Record<string, unknown>;
-}): Promise<FunnelMessageResult> {
+  templateValues?: Record<string, string>;
+} & ({ text: string } | { eventType: "assessment_instructions_sent"; text?: undefined })): Promise<FunnelMessageResult> {
   const claimed = await claimFunnelEvent(args.admin, args);
   if (!claimed) return { sent: true, reason: "already_processed" };
 
   try {
+    await requireCompanyFeature(args.admin as unknown as FeatureEntitlementClient, args.companyId, "hasWhatsApp");
+    const event = ({
+      fiscal_registration_link_sent: "fiscal_invite",
+      payment_link_sent: "payment_link",
+      assessment_instructions_sent: "assessment_onboarding",
+    } as Partial<Record<string, WhatsAppEvent>>)[args.eventType];
+    const envelope = event ? await readCompanyProductSettings(args.admin, args.companyId) : { settings: DEFAULT_COMPANY_PRODUCT_SETTINGS, version: 0 };
+    const isAssessment = event === "assessment_onboarding";
+    const firstPrescriptionDays = envelope.settings.business.assessment_sla_business_days;
+    const fallback = args.text ?? buildAssessmentOnboardingMessage({
+      fullName: args.fullName, hasAnamnesis: args.payload?.has_anamnesis === true,
+      firstPrescriptionBusinessDays: firstPrescriptionDays,
+    });
+    const values = messageValues({
+      nome: args.fullName, prazo: firstPrescriptionDays, data: "", ...args.templateValues,
+      ...(isAssessment ? {
+        prazo: Math.max(ASSESSMENT_BUSINESS_DAYS, firstPrescriptionDays),
+        data: "a data definida a partir do recebimento do material",
+      } : {}),
+    }, envelope.settings.brand.company_name);
+    const text = event && envelope.version > 0
+      ? eventMessage(envelope.settings.messages, event, values, fallback) : fallback;
     const remoteJid = normalizeFunnelRemoteJid(args.phone || "", args.countryCode);
     if (!remoteJid) throw new Error("Aluno sem WhatsApp válido.");
 
@@ -213,10 +242,27 @@ export async function sendFunnelWhatsAppMessage(args: {
       }).eq("id", chatResult.data.id);
     }
 
+    await requireCompanyFeature(args.admin as unknown as FeatureEntitlementClient, args.companyId, "hasWhatsApp");
+    const handledSequence = event && await dispatchConfiguredMessageSequence({
+      admin: args.admin, companyId: args.companyId, chatId: chatResult.data.id,
+      occurrence: `funnel:${args.studentId}:${args.eventKey}`,
+      configured: !!envelope.settings.message_sequences?.[event],
+      parts: eventMessageSequence(envelope.settings, event, values, fallback),
+      recipient: remoteJid, instanceName: instance.instance_name, evoUrl, evoKey,
+      metadata: { settingsVersion: envelope.version },
+      beforeSend: async () => {
+        const current = await args.admin.from('students').select('phone,whatsapp,country_code').eq('id', args.studentId).eq('company_id', args.companyId).maybeSingle();
+        if (current.error || !current.data || normalizeFunnelRemoteJid(current.data.whatsapp || current.data.phone || '', current.data.country_code) !== remoteJid) throw new Error('sequence_recipient_changed');
+        const chat = await args.admin.from('whatsapp_chats').select('student_id,remote_jid,instance_id').eq('id', chatResult.data.id).eq('company_id', args.companyId).maybeSingle();
+        const live = await args.admin.from('whatsapp_instances').select('instance_name,status').eq('id', instance.id).eq('company_id', args.companyId).maybeSingle();
+        if (chat.error || chat.data?.student_id !== args.studentId || chat.data?.remote_jid !== remoteJid || chat.data?.instance_id !== instance.id || live.error || live.data?.status !== 'connected' || live.data?.instance_name !== instance.instance_name) throw new Error('sequence_recipient_changed');
+      },
+    });
+    if (!handledSequence) {
     const response = await fetch(`${evoUrl}/message/sendText/${instance.instance_name}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", apikey: evoKey },
-      body: JSON.stringify({ number: remoteJid.replace(/@.*$/, ""), text: args.text }),
+      body: JSON.stringify({ number: remoteJid.replace(/@.*$/, ""), text }),
     });
     if (!response.ok) {
       throw new Error(`Falha no provedor WhatsApp (status ${response.status}).`);
@@ -226,7 +272,7 @@ export async function sendFunnelWhatsAppMessage(args: {
     const messageResult = await args.admin.from("whatsapp_messages").insert({
       chat_id: chatResult.data.id,
       company_id: args.companyId,
-      content: args.text,
+      content: text,
       source: "outgoing",
       type: "text",
       is_from_me: true,
@@ -236,11 +282,12 @@ export async function sendFunnelWhatsAppMessage(args: {
     });
     if (messageResult.error) throw messageResult.error;
     await args.admin.from("whatsapp_chats").update({
-      last_message: args.text,
+      last_message: text,
       last_message_at: sentAt,
       updated_at: sentAt,
       unread_count: 0,
     }).eq("id", chatResult.data.id);
+    }
     await completeFunnelEvent(args.admin, args.studentId, args.eventKey, "completed");
     return { sent: true, chatId: chatResult.data.id };
   } catch (error) {
@@ -298,6 +345,9 @@ export async function sendPreRegistrationConfirmation(args: {
   };
 
   try {
+    await requireCompanyFeature(args.admin as unknown as FeatureEntitlementClient, args.companyId, "hasWhatsApp");
+    const envelope = await readCompanyProductSettings(args.admin, args.companyId);
+    const text = envelope.version > 0 ? eventMessage(envelope.settings.messages, 'pre_registration_confirmation', messageValues({ nome: args.fullName }, envelope.settings.brand.company_name), args.text) : args.text;
     const remoteJid = normalizeFunnelRemoteJid(args.phone, args.countryCode);
     if (!remoteJid) throw new Error("WhatsApp inválido para confirmação.");
     const instanceResult = await args.admin.from("whatsapp_instances")
@@ -342,10 +392,25 @@ export async function sendPreRegistrationConfirmation(args: {
     const evoUrl = readEdgeEnv("EVOLUTION_API_URL");
     const evoKey = readEdgeEnv("EVOLUTION_API_KEY");
     if (!evoUrl || !evoKey) throw new Error("Evolution API não configurada.");
+    await requireCompanyFeature(args.admin as unknown as FeatureEntitlementClient, args.companyId, "hasWhatsApp");
+    const handledSequence = await dispatchConfiguredMessageSequence({
+      admin: args.admin, companyId: args.companyId, chatId: chatResult.data.id,
+      occurrence: `lead:${args.leadId}:${eventKey}`, configured: !!envelope.settings.message_sequences?.pre_registration_confirmation,
+      parts: eventMessageSequence(envelope.settings, 'pre_registration_confirmation', messageValues({ nome: args.fullName }, envelope.settings.brand.company_name), args.text),
+      recipient: remoteJid, instanceName: instance.instance_name, evoUrl, evoKey,
+      metadata: { settingsVersion: envelope.version },
+      beforeSend: async () => {
+        const current = await args.admin.from('leads').select('phone').eq('id', args.leadId).eq('company_id', args.companyId).maybeSingle();
+        const chat = await args.admin.from('whatsapp_chats').select('student_id,remote_jid,instance_id').eq('id', chatResult.data.id).eq('company_id', args.companyId).maybeSingle();
+        const live = await args.admin.from('whatsapp_instances').select('instance_name,status').eq('id', instance.id).eq('company_id', args.companyId).maybeSingle();
+        if (current.error || !current.data || normalizeFunnelRemoteJid(current.data.phone || '', args.countryCode) !== remoteJid || chat.error || chat.data?.remote_jid !== remoteJid || (chat.data?.student_id || null) !== (chatResult.data.student_id || null) || chat.data?.instance_id !== instance.id || live.error || live.data?.status !== 'connected' || live.data?.instance_name !== instance.instance_name) throw new Error('sequence_recipient_changed');
+      },
+    });
+    if (!handledSequence) {
     const response = await fetch(`${evoUrl}/message/sendText/${instance.instance_name}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", apikey: evoKey },
-      body: JSON.stringify({ number: remoteJid.replace(/@.*$/, ""), text: args.text }),
+      body: JSON.stringify({ number: remoteJid.replace(/@.*$/, ""), text }),
     });
     if (!response.ok) throw new Error(`Falha no provedor WhatsApp (status ${response.status}).`);
     const providerPayload = await response.json().catch(() => ({}));
@@ -353,7 +418,7 @@ export async function sendPreRegistrationConfirmation(args: {
     const messageResult = await args.admin.from("whatsapp_messages").insert({
       chat_id: chatResult.data.id,
       company_id: args.companyId,
-      content: args.text,
+      content: text,
       source: "outgoing",
       type: "text",
       is_from_me: true,
@@ -364,11 +429,12 @@ export async function sendPreRegistrationConfirmation(args: {
     if (messageResult.error) throw messageResult.error;
     await args.admin.from("whatsapp_chats").update({
       contact_name: args.fullName,
-      last_message: args.text,
+      last_message: text,
       last_message_at: sentAt,
       updated_at: sentAt,
       unread_count: 0,
     }).eq("id", chatResult.data.id).eq("company_id", args.companyId);
+    }
     await finish("completed");
     return { sent: true, chatId: chatResult.data.id };
   } catch (error) {

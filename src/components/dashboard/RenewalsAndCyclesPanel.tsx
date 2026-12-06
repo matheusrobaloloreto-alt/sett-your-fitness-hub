@@ -4,7 +4,10 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { RefreshCw, Timer } from "lucide-react";
 import { format, addDays } from "date-fns";
 import { useNavigate } from "react-router-dom";
-import { BnitoContextButton } from "@/components/BnitoFloatingAssistant";
+import { useDashboardSnapshot } from "@/contexts/DashboardSnapshotContext";
+import { cn } from "@/lib/utils";
+import { useCompanyExperiencePolicy } from '@/hooks/useCompanyExperiencePolicy';
+import { DEFAULT_COMPANY_PRODUCT_SETTINGS, fetchCompanyProductSettings } from '@/lib/companyProductSettings';
 
 interface PanelData {
   expiringContracts: any[];
@@ -14,13 +17,14 @@ interface PanelData {
 }
 
 async function fetchRenewalsAndCycles(effectiveCompanyId: string | null | undefined): Promise<PanelData> {
-  const thirtyDaysFromNow = format(addDays(new Date(), 30), "yyyy-MM-dd");
+  const experience = effectiveCompanyId ? (await fetchCompanyProductSettings(effectiveCompanyId)).settings.experience : DEFAULT_COMPANY_PRODUCT_SETTINGS.experience;
+  const renewalDate = format(addDays(new Date(), experience.renewal_notice_days), "yyyy-MM-dd");
 
   let expiringQuery = supabase
     .from("enrollments")
     .select("*, trainer_id, students(full_name, status), plans(name)")
     .eq("status", "active")
-    .lte("end_date", thirtyDaysFromNow)
+    .lte("end_date", renewalDate)
     .order("end_date", { ascending: true });
 
   let awaitingRenewalQuery = supabase
@@ -104,36 +108,52 @@ async function fetchRenewalsAndCycles(effectiveCompanyId: string | null | undefi
 interface Props {
   effectiveCompanyId: string | null | undefined;
   routePrefix: string;
+  readOnly?: boolean;
   /** When true, only the RENOVAÇÃO card is rendered (intended to sit beside another card in a 2-col grid). */
   renewalsOnly?: boolean;
   /** When true, only the TROCA DE TREINO card is rendered. */
   cyclesOnly?: boolean;
 }
 
-export function RenewalsAndCyclesPanel({ effectiveCompanyId, routePrefix, renewalsOnly, cyclesOnly }: Props) {
+export function RenewalsAndCyclesPanel({ effectiveCompanyId, routePrefix, readOnly = false, renewalsOnly, cyclesOnly }: Props) {
+  const { policy, isPending: policyPending, error: policyError } = useCompanyExperiencePolicy(effectiveCompanyId);
   const navigate = useNavigate();
-  const { data } = useQuery({
-    queryKey: ["renewals-cycles", effectiveCompanyId ?? "all"],
+  const snapshot = useDashboardSnapshot();
+  const renewalSnapshot = snapshot?.renewals;
+  const snapshotData = readOnly && snapshot ? {
+    expiringContracts: renewalSnapshot?.expiringContracts || [],
+    awaitingRenewal: renewalSnapshot?.awaitingRenewal || [],
+    cycleCountdowns: renewalSnapshot?.cycleCountdowns || [],
+    trainerMap: renewalSnapshot?.trainerMap || {},
+  } : null;
+  const { data: queriedData, error: loadError } = useQuery({
+    queryKey: ["renewals-cycles", effectiveCompanyId ?? "all", policy.renewal_notice_days],
     queryFn: () => fetchRenewalsAndCycles(effectiveCompanyId),
     staleTime: 60_000,
+    enabled: !readOnly && Boolean(effectiveCompanyId) && !policyPending,
   });
+  const data = snapshotData ?? queriedData;
 
   const expiringContracts = data?.expiringContracts || [];
   const awaitingRenewal = data?.awaitingRenewal || [];
   const cycleCountdowns = data?.cycleCountdowns || [];
   const trainerMap = data?.trainerMap || {};
+  if (policyError || loadError) return <p role="alert" className="text-sm text-destructive">Nao foi possivel carregar a politica de renovacao.</p>;
+  const openStudent = (studentId: string | null | undefined) => {
+    if (readOnly || !studentId) return;
+    navigate(`/${routePrefix}/students/${studentId}`);
+  };
+  const rowClassName = cn(
+    "flex items-center justify-between rounded-lg border border-border bg-secondary/50 p-3 transition-all",
+    !readOnly && "cursor-pointer hover:brightness-110",
+  );
+  const studentNameClassName = "max-w-full truncate text-left font-sans text-sm font-medium text-foreground";
 
   const renewalsCard = (
     <Card className="bg-card border-border">
       <CardHeader>
         <CardTitle className="text-primary text-xl flex items-center gap-2">
           <RefreshCw className="h-5 w-5" />RENOVAÇÃO
-          <BnitoContextButton
-            label="renovacoes"
-            context={`Painel de renovacao: ${awaitingRenewal.length} aguardando renovacao e ${expiringContracts.length} contratos vencendo.`}
-            question="Como devo priorizar renovacoes e contratos perto do vencimento?"
-            className="ml-auto"
-          />
         </CardTitle>
       </CardHeader>
       <CardContent>
@@ -144,19 +164,23 @@ export function RenewalsAndCyclesPanel({ effectiveCompanyId, routePrefix, renewa
               {awaitingRenewal.map((contract: any) => {
                 const isOverdue = contract.payment_status === "overdue";
                 return (
-                  <div key={contract.id} className="flex items-center justify-between p-3 rounded-lg bg-secondary/50 border border-border cursor-pointer hover:brightness-110 transition-all" onClick={() => navigate(`/${routePrefix}/students/${contract.student_id}`)}>
+                  <div key={contract.id} className={rowClassName} onClick={readOnly ? undefined : () => openStudent(contract.student_id)}>
                     <div>
-                      <button
-                        type="button"
-                        className="max-w-full truncate text-left font-sans text-sm font-medium text-foreground hover:text-primary hover:underline"
-                        title="Abrir perfil do aluno"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          navigate(`/${routePrefix}/students/${contract.student_id}`);
-                        }}
-                      >
-                        {contract.students?.full_name}
-                      </button>
+                      {readOnly ? (
+                        <p className={studentNameClassName}>{contract.students?.full_name}</p>
+                      ) : (
+                        <button
+                          type="button"
+                          className={`${studentNameClassName} hover:text-primary hover:underline`}
+                          title="Abrir perfil do aluno"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            openStudent(contract.student_id);
+                          }}
+                        >
+                          {contract.students?.full_name}
+                        </button>
+                      )}
                       <p className="text-muted-foreground text-xs font-sans">{contract.plans?.name}</p>
                       {contract.trainer_id && trainerMap[contract.trainer_id] && (
                         <p className="text-muted-foreground/70 text-[11px] font-sans">Treinador: {trainerMap[contract.trainer_id]}</p>
@@ -178,26 +202,30 @@ export function RenewalsAndCyclesPanel({ effectiveCompanyId, routePrefix, renewa
             {expiringContracts.map((contract: any) => {
               const daysLeft = Math.ceil((new Date(contract.end_date).getTime() - Date.now()) / (1000 * 60 * 60 * 24));
               return (
-                <div key={contract.id} className="flex items-center justify-between p-3 rounded-lg bg-secondary/50 border border-border cursor-pointer hover:brightness-110 transition-all" onClick={() => navigate(`/${routePrefix}/students/${contract.student_id}`)}>
+                <div key={contract.id} className={rowClassName} onClick={readOnly ? undefined : () => openStudent(contract.student_id)}>
                   <div>
-                    <button
-                      type="button"
-                      className="max-w-full truncate text-left font-sans text-sm font-medium text-foreground hover:text-primary hover:underline"
-                      title="Abrir perfil do aluno"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        navigate(`/${routePrefix}/students/${contract.student_id}`);
-                      }}
-                    >
-                      {contract.students?.full_name}
-                    </button>
+                    {readOnly ? (
+                      <p className={studentNameClassName}>{contract.students?.full_name}</p>
+                    ) : (
+                      <button
+                        type="button"
+                        className={`${studentNameClassName} hover:text-primary hover:underline`}
+                        title="Abrir perfil do aluno"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          openStudent(contract.student_id);
+                        }}
+                      >
+                        {contract.students?.full_name}
+                      </button>
+                    )}
                     <p className="text-muted-foreground text-xs font-sans">{contract.plans?.name}</p>
                     {contract.trainer_id && trainerMap[contract.trainer_id] && (
                       <p className="text-muted-foreground/70 text-[11px] font-sans">Treinador: {trainerMap[contract.trainer_id]}</p>
                     )}
                   </div>
                   <span className={`text-xs font-sans font-medium px-2 py-1 rounded ${
-                    daysLeft <= 7 ? "bg-destructive/20 text-destructive" :
+                    daysLeft <= policy.renewal_notice_days ? "bg-destructive/20 text-destructive" :
                     daysLeft <= 15 ? "bg-warning/20 text-warning" : "bg-primary/20 text-primary"
                   }`}>
                     {daysLeft}d restantes
@@ -218,28 +246,22 @@ export function RenewalsAndCyclesPanel({ effectiveCompanyId, routePrefix, renewa
       <CardHeader>
         <CardTitle className="text-primary text-xl flex items-center gap-2">
           <Timer className="h-5 w-5" />TROCA DE TREINO
-          <BnitoContextButton
-            label="troca de treino"
-            context={`Painel de troca de treino com ${cycleCountdowns.length} ciclos ativos ou perto do vencimento.`}
-            question="Quais ciclos precisam de troca de treino primeiro e como decidir o foco?"
-            className="ml-auto"
-          />
         </CardTitle>
       </CardHeader>
       <CardContent>
         {cycleCountdowns.length > 0 ? (
           <div className="space-y-3 max-h-[300px] overflow-auto">
             {cycleCountdowns.map((m: any, i: number) => (
-              <div key={i} className="flex items-center justify-between p-3 rounded-lg bg-secondary/50 border border-border cursor-pointer hover:brightness-110 transition-all" onClick={() => m.student_id && navigate(`/${routePrefix}/students/${m.student_id}`)}>
+              <div key={i} className={rowClassName} onClick={readOnly ? undefined : () => openStudent(m.student_id)}>
                 <div>
-                  {m.student_id ? (
+                  {m.student_id && !readOnly ? (
                     <button
                       type="button"
-                      className="max-w-full truncate text-left font-sans text-sm font-medium text-foreground hover:text-primary hover:underline"
+                      className={`${studentNameClassName} hover:text-primary hover:underline`}
                       title="Abrir perfil do aluno"
                       onClick={(event) => {
                         event.stopPropagation();
-                        navigate(`/${routePrefix}/students/${m.student_id}`);
+                        openStudent(m.student_id);
                       }}
                     >
                       {m.student_name}
@@ -254,7 +276,7 @@ export function RenewalsAndCyclesPanel({ effectiveCompanyId, routePrefix, renewa
                 </div>
                 <span className={`text-xs font-sans font-medium px-2 py-1 rounded ${
                   m.days_left <= 0 ? "bg-destructive/20 text-destructive" :
-                  m.days_left <= 7 ? "bg-warning/20 text-warning" : "bg-primary/20 text-primary"
+                  m.days_left <= policy.renewal_notice_days ? "bg-warning/20 text-warning" : "bg-primary/20 text-primary"
                 }`}>
                   {m.days_left <= 0 ? "Vencido!" : `${m.days_left}d para troca`}
                 </span>

@@ -1,4 +1,8 @@
-import { useEffect, useState } from "react";
+import { readPages } from "@/lib/pagedRead";
+import { readCurrentStudentContracts } from "@/lib/studentRosterReads";
+import { PORTFOLIO_TRAINER_COLUMN, PORTFOLIO_TRAINER_LABEL, STUDENT_RECORD_STATUS_FILTERS, countStudentRecords, studentContractLabel, studentRecordStatusLabel, type StudentContractSummary } from "@/lib/studentRoster";
+import { normalizeSearchText } from "@/lib/normalizeSearchText";
+import { useEffect, useState, useRef, useCallback } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -15,16 +19,19 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { useMaster } from "@/contexts/MasterContext";
 import { formatCPF, formatCEP, formatPhoneForCountry } from "@/lib/masks";
 import { lookupCep, lookupCepByAddress } from "@/lib/cep";
-import { format, addWeeks } from "date-fns";
+import { format } from "date-fns";
 import { ptBR } from "date-fns/locale";
-import { BnitoContextButton } from "@/components/BnitoFloatingAssistant";
 import { StudentChatButton } from "@/components/admin/StudentChatButton";
+import { AthleticClubStar } from "@/components/AthleticClubStar";
 import { preRegistrationUrl } from "@/lib/publicFlowLinks";
 import { fiscalRegistrationValidation, isBrazilianCountry, normalizeCountryCode, normalizeFiscalDocument } from "@/lib/fiscalRegistration";
 import { isInfluencerPlan } from "@/lib/influencerPlan";
 
+import { generateStudentLoginAccess, studentCanonicalContact } from "@/lib/studentChat";
+
 interface Student {
   id: string;
+  company_id: string | null;
   full_name: string;
   email: string | null;
   phone: string | null;
@@ -44,13 +51,14 @@ interface Student {
   selected_plan_id: string | null;
   assigned_trainer_id: string | null;
   created_at: string;
-  plan_name?: string;
+  currentContract?: StudentContractSummary | null;
 }
 
 interface Plan {
   id: string;
   name: string;
   duration_weeks: number;
+  duration_days?: number | null;
   plan_kind: string;
 }
 
@@ -59,13 +67,6 @@ interface Trainer {
   full_name: string;
 }
 
-const statusLabels: Record<string, string> = {
-  interested: "Interessado",
-  active: "Ativo",
-  pending: "Pendente",
-  inactive: "Inativo",
-  awaiting_renewal: "Aguardando Renovação",
-};
 const statusColors: Record<string, string> = {
   interested: "bg-blue-500/10 text-blue-700 border-blue-500/30",
   active: "bg-success/15 text-success border-success/30",
@@ -75,12 +76,6 @@ const statusColors: Record<string, string> = {
 };
 
 const emptyForm = { full_name: "", email: "", phone: "", status: "interested", notes: "", birth_date: "", cpf: "", cep: "", address: "", address_number: "", neighborhood: "", city: "", state: "", whatsapp: "", country_code: "BR" };
-
-type StudentCredentialsResponse = {
-  email?: unknown;
-  password?: unknown;
-  error?: unknown;
-};
 
 const normalizeEmail = (value: string | null | undefined) => (value || "").trim().toLowerCase();
 const onlyDigits = (value: string | null | undefined) => (value || "").replace(/\D/g, "");
@@ -107,16 +102,22 @@ function findDuplicateStudent(students: Student[], payload: { email: string | nu
 
 export default function StudentsManager() {
   const [students, setStudents] = useState<Student[]>([]);
+  const loadGeneration = useRef(0);
+  const contextRef = useRef("");
+  const [loadError, setLoadError] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [contractReadError, setContractReadError] = useState(false);
   const [plans, setPlans] = useState<Plan[]>([]);
   const [trainers, setTrainers] = useState<Trainer[]>([]);
   const [searchParams] = useSearchParams();
   const initialStatus = searchParams.get("status");
-  const [filter, setFilter] = useState(initialStatus && ["interested", "active", "pending", "inactive", "awaiting_renewal"].includes(initialStatus) ? initialStatus : "all");
+  const [filter, setFilter] = useState(initialStatus && STUDENT_RECORD_STATUS_FILTERS.some(option => option.id === initialStatus) ? initialStatus : "all");
   const [search, setSearch] = useState("");
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState<Student | null>(null);
   const [form, setForm] = useState(emptyForm);
   const [saving, setSaving] = useState(false);
+  const [assigningStudentId, setAssigningStudentId] = useState<string | null>(null);
   const [accessLoadingId, setAccessLoadingId] = useState<string | null>(null);
   const [batchAccessLoading, setBatchAccessLoading] = useState(false);
 
@@ -145,83 +146,80 @@ export default function StudentsManager() {
   const navigate = useNavigate();
   const { viewingCompany, isViewingCompany } = useMaster();
   const effectiveCompanyId = role === "master" ? (isViewingCompany ? viewingCompany?.id : null) : companyId;
+  const canManageCompanyStudents = Boolean(session?.user?.id && effectiveCompanyId)
+    && ["trainer", "coordinator", "admin", "master"].includes(role || "");
   const rolePrefix = role === "coordinator" ? "/coordinator" : role === "trainer" ? "/trainer" : "/admin";
 
-  useEffect(() => { loadData(); }, [effectiveCompanyId]);
+  const readContext = `${effectiveCompanyId || ""}:${role || ""}:${session?.user?.id || ""}`;
+  contextRef.current = readContext;
 
-  const loadData = async () => {
-    // Don't load until we know which company we're in (avoids empty trainers list on first paint)
-    if (!effectiveCompanyId) return;
-
-    const studentsQuery = supabase.from("students").select("*").eq("company_id", effectiveCompanyId).order("full_name");
-    const plansQuery = supabase.from("plans").select("id, name, duration_weeks, plan_kind").eq("is_active", true).eq("company_id", effectiveCompanyId).order("name");
-    // Restrict trainer/coordinator/admin lookup to the current company via company_members
-    const membersQuery = supabase.from("company_members").select("user_id").eq("company_id", effectiveCompanyId);
-
-    const [{ data: studentsData }, { data: plansData }, { data: membersData }] = await Promise.all([
-      studentsQuery,
-      plansQuery,
-      membersQuery,
-    ]);
-
-    setPlans(plansData || []);
-
-    // Load trainers (filtered by company members + relevant roles)
-    const memberIds = (membersData || []).map(m => m.user_id);
-    if (memberIds.length > 0) {
-      const [{ data: rolesData }, { data: profiles }] = await Promise.all([
-        supabase.from("user_roles").select("user_id, role").in("user_id", memberIds).in("role", ["admin", "coordinator", "trainer"]),
-        supabase.from("profiles").select("user_id, full_name").in("user_id", memberIds),
+  const loadData = useCallback(async () => {
+    const context = readContext;
+    if (context !== contextRef.current) return;
+    const generation = ++loadGeneration.current;
+    const current = () => generation === loadGeneration.current && contextRef.current === context;
+    setStudents([]); setPlans([]); setTrainers([]);
+    setContractReadError(false); setLoadError(false); setLoading(false);
+    if (!effectiveCompanyId || !canManageCompanyStudents) return;
+    setLoading(true);
+    try {
+      const [studentsData, planRead, directoryRead] = await Promise.all([
+        readPages((from, to) => supabase.from("students").select("*").eq("company_id", effectiveCompanyId)
+          .order("full_name").order("id").range(from, to)),
+        supabase.from("plans").select("id, name, duration_weeks, duration_days, plan_kind").eq("is_active", true).eq("company_id", effectiveCompanyId).order("name"),
+        (supabase as any).rpc("get_company_student_staff_directory", { _company_id: effectiveCompanyId }),
       ]);
-      const trainerIds = new Set((rolesData || []).map(r => r.user_id));
-      setTrainers(
-        (profiles || [])
-          .filter(p => trainerIds.has(p.user_id))
-          .map(p => ({ user_id: p.user_id, full_name: p.full_name || "Sem nome" }))
-      );
-    } else {
-      setTrainers([]);
+      if (!current()) return;
+      if (studentsData.some(student => student.company_id !== effectiveCompanyId)) throw new Error("Student scope unavailable");
+      const contracts = await readCurrentStudentContracts(effectiveCompanyId, studentsData.map(student => student.id))
+        .catch(() => null);
+      if (!current()) return;
+      const enriched = studentsData.map(student => ({
+        ...student,
+        currentContract: contracts ? contracts.get(student.id) ?? null : undefined,
+      }));
+      setStudents(enriched);
+      setPlans(planRead.error ? [] : planRead.data || []);
+      setTrainers(directoryRead.error ? [] : (directoryRead.data || []).map(member => ({
+        user_id: member.user_id, full_name: member.full_name || "Sem nome",
+      })).sort((a, b) => a.full_name.localeCompare(b.full_name, "pt-BR")));
+      setContractReadError(!contracts || [...contracts.values()].some(contract => contract.planId && !contract.planName));
+      setLoadError(Boolean(planRead.error || directoryRead.error));
+    } catch {
+      if (current()) { setStudents([]); setPlans([]); setTrainers([]); setLoadError(true); }
+    } finally {
+      if (current()) setLoading(false);
     }
+  }, [readContext, effectiveCompanyId, canManageCompanyStudents]);
 
-    // Load enrollments for plan names
-    if (studentsData) {
-      const studentIds = studentsData.map(s => s.id);
-      const { data: enrollments } = await supabase
-        .from("enrollments").select("student_id, plan_id, status")
-        .in("student_id", studentIds).in("status", ["active", "awaiting_training", "awaiting_renewal"]);
+  useEffect(() => {
+    setOpen(false); setEditing(null); setForm(emptyForm);
+    void loadData();
+    return () => { loadGeneration.current += 1; };
+  }, [loadData]);
 
-      const planMap = new Map((plansData || []).map(p => [p.id, p.name]));
-      const studentPlanMap = new Map<string, string>();
-      const studentEnrollPlanIdMap = new Map<string, string>();
-      (enrollments || []).forEach(e => {
-        if (!studentPlanMap.has(e.student_id)) {
-          studentPlanMap.set(e.student_id, planMap.get(e.plan_id) || "");
-          studentEnrollPlanIdMap.set(e.student_id, e.plan_id);
-        }
-      });
-      setStudents(studentsData.map(s => ({
-        ...s,
-        selected_plan_id: s.selected_plan_id || studentEnrollPlanIdMap.get(s.id) || null,
-        plan_name: studentPlanMap.get(s.id) || (s.selected_plan_id ? planMap.get(s.selected_plan_id) : undefined)
-      })));
-    }
-  };
-
-  const filtered = students.filter(s => {
+  const companyStudents = students.filter(student => student.company_id === effectiveCompanyId);
+  const counts = countStudentRecords(companyStudents);
+  const countsAvailable = Boolean(effectiveCompanyId && !loading && !loadError);
+  const filtered = companyStudents.filter(s => {
     if (filter !== "all" && s.status !== filter) return false;
     if (search) {
-      const q = search.toLowerCase();
-      return s.full_name.toLowerCase().includes(q) || (s.email?.toLowerCase().includes(q) ?? false) || (s.cpf?.includes(search) ?? false);
+      const q = normalizeSearchText(search);
+      return normalizeSearchText(s.full_name).includes(q) || normalizeSearchText(s.email).includes(q) || (s.cpf?.includes(search) ?? false);
     }
     return true;
   });
-  const activeWithoutAccess = students.filter(s => s.status === "active" && !s.user_id);
+  const canManageStudent = (student: Student) => (
+    canManageCompanyStudents && student.company_id === effectiveCompanyId
+  );
+  const activeWithoutAccess = students.filter(s => canManageStudent(s) && s.status === "active" && !s.user_id);
   const activeWithoutAccessWithEmail = activeWithoutAccess.filter(s => !!s.email);
   const activeWithoutAccessNoEmail = activeWithoutAccess.length - activeWithoutAccessWithEmail.length;
 
-  const openCreate = () => { setEditing(null); setForm(emptyForm); setOpen(true); };
+  const openCreate = () => { if (!canManageCompanyStudents) return; setEditing(null); setForm(emptyForm); setOpen(true); };
 
   const openEdit = (s: Student) => {
+    if (!canManageStudent(s)) return;
     const brazilian = isBrazilianCountry(s.country_code);
     setEditing(s);
     setForm({
@@ -238,6 +236,7 @@ export default function StudentsManager() {
   };
 
   const handleSave = async () => {
+    if (!canManageCompanyStudents || (editing && !canManageStudent(editing))) return;
     if (!form.full_name.trim()) return;
 
     // Validação de dados de cobrança (necessários para o link de pagamento funcionar)
@@ -291,7 +290,7 @@ export default function StudentsManager() {
     }
 
     if (editing) {
-      const { error } = await supabase.from("students").update(payload).eq("id", editing.id);
+      const { error } = await supabase.from("students").update(payload).eq("id", editing.id).eq("company_id", effectiveCompanyId!);
       if (error) { toast({ title: "Erro", description: error.message, variant: "destructive" }); return; }
       // Sync address to Asaas
       try {
@@ -318,24 +317,40 @@ export default function StudentsManager() {
   };
 
   const handleDelete = async (id: string) => {
-    const { error } = await supabase.from("students").delete().eq("id", id);
+    const student = students.find((s) => s.id === id);
+    if (!student || !canManageStudent(student)) return;
+    const { error } = await supabase.from("students").delete().eq("id", id).eq("company_id", effectiveCompanyId!);
     if (error) { toast({ title: "Erro", description: error.message, variant: "destructive" }); return; }
     toast({ title: "Aluno removido" });
     loadData();
   };
 
   const handleAssignTrainer = async (studentId: string, trainerId: string) => {
-    const { error } = await supabase.from("students").update({ assigned_trainer_id: trainerId }).eq("id", studentId);
-    if (error) {
-      console.error("[handleAssignTrainer] update failed:", error);
-      toast({ title: "Erro ao atribuir treinador", description: `${error.message}${error.code ? ` (código ${error.code})` : ""}`, variant: "destructive" });
-      return;
+    const student = students.find((s) => s.id === studentId);
+    if (assigningStudentId || !student || !canManageStudent(student) || student.assigned_trainer_id === trainerId || !trainers.some((t) => t.user_id === trainerId)) return;
+    setAssigningStudentId(studentId);
+    try {
+      const { error } = await (supabase as any).rpc("reassign_student_trainer", {
+        _student_id: studentId,
+        _trainer_id: trainerId,
+        _expected_trainer_id: student.assigned_trainer_id || null,
+      });
+      if (error) {
+        toast({ title: "Erro ao atribuir treinador", description: error.message, variant: "destructive" });
+        return;
+      }
+      toast({ title: "Treinador atribuído!" });
+      await loadData();
+    } catch (error) {
+      toast({ title: "Erro ao atribuir treinador", description: errorMessage(error, "Tente novamente."), variant: "destructive" });
+    } finally {
+      setAssigningStudentId(null);
     }
-    toast({ title: "Treinador atribuído!" });
-    loadData();
   };
 
   const handleChangePlan = async (studentId: string, planId: string) => {
+    const student = students.find((s) => s.id === studentId);
+    if (!student || !canManageStudent(student)) return;
     const selectedPlan = plans.find((plan) => plan.id === planId);
     if (!selectedPlan || !effectiveCompanyId) return;
     const { error } = isInfluencerPlan(selectedPlan)
@@ -361,6 +376,7 @@ export default function StudentsManager() {
   };
 
   const handleStartEnrollment = async (s: Student) => {
+    if (!canManageStudent(s)) return;
     const plan = plans.find(p => p.id === s.selected_plan_id);
     if (isInfluencerPlan(plan)) {
       await handleChangePlan(s.id, plan.id);
@@ -373,23 +389,29 @@ export default function StudentsManager() {
     if (!plan) return;
     setSaving(true);
     const startDate = new Date();
-    const endDate = addWeeks(startDate, plan.duration_weeks);
-    const { error } = await supabase.from("enrollments").insert({
-      student_id: s.id, plan_id: s.selected_plan_id, trainer_id: s.assigned_trainer_id,
-      start_date: format(startDate, "yyyy-MM-dd"), end_date: format(endDate, "yyyy-MM-dd"),
-      created_by: session.user.id, status: "awaiting_training", company_id: effectiveCompanyId,
+    const startDateValue = format(startDate, "yyyy-MM-dd");
+    const { data: replacementRows, error } = await supabase.rpc("replace_student_enrollment", {
+      _student_id: s.id,
+      _company_id: effectiveCompanyId,
+      _plan_id: s.selected_plan_id,
+      _trainer_id: s.assigned_trainer_id,
+      _start_date: startDateValue,
+      _clear_carried_over_cycle: false,
     });
-    if (!error) await supabase.from("students").update({
-      status: "active",
-      sales_stage: "active",
-      activated_at: new Date().toISOString(),
-    }).eq("id", s.id).eq("company_id", effectiveCompanyId);
+    const enrollmentId = Array.isArray(replacementRows) ? replacementRows[0]?.enrollment_id : (replacementRows as any)?.enrollment_id;
     setSaving(false);
     if (error) { toast({ title: "Erro ao criar matrícula", description: error.message, variant: "destructive" }); return; }
+    if (!enrollmentId) {
+      toast({ title: "Matrícula criada sem confirmação local", description: "O servidor não retornou a matrícula criada. Recarregue o aluno antes de prescrever.", variant: "destructive" });
+      return;
+    }
     toast({ title: "Matrícula criada! Aguardando prescrição do treinador." });
     loadData();
   };
 
+  const accessBusy = useRef(false);
+  const accessCompanyRef = useRef(effectiveCompanyId);
+  accessCompanyRef.current = effectiveCompanyId;
   const studentLoginUrl = `${window.location.origin}/auth?as=student`;
 
   const copyText = async (text: string) => {
@@ -401,10 +423,10 @@ export default function StudentsManager() {
       ta.style.position = "fixed";
       ta.style.left = "-9999px";
       document.body.appendChild(ta);
-      ta.focus();
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
+      let copied = false;
+      try { ta.focus(); ta.select(); copied = document.execCommand("copy"); }
+      finally { document.body.removeChild(ta); }
+      if (!copied) throw new Error("Não foi possível copiar o acesso. A senha já foi gerada; confira o cadastro antes de tentar novamente.");
     }
   };
 
@@ -420,39 +442,40 @@ export default function StudentsManager() {
   };
 
   const requestStudentCredentials = async (student: Student): Promise<{ email: string; password: string } | null> => {
+    if (!canManageStudent(student)) return null;
     if (!student.email) {
       toast({ title: "Sem e-mail", description: "Cadastre um e-mail no aluno para gerar o acesso.", variant: "destructive" });
       return null;
     }
 
-    const { data, error } = await supabase.functions.invoke<StudentCredentialsResponse>("student-login-credentials", {
-      body: { student_id: student.id },
-    });
-    if (error || data?.error) {
-      throw new Error(errorMessage(data?.error || error, "Falha ao gerar acesso"));
-    }
-    if (typeof data?.email !== "string" || typeof data?.password !== "string") {
-      throw new Error("Resposta inválida ao gerar acesso");
-    }
-    return { email: data.email, password: data.password };
+    const contact = studentCanonicalContact(student);
+    if (!contact.ready) throw new Error(contact.reason);
+    if (!effectiveCompanyId || student.company_id !== effectiveCompanyId) throw new Error("Empresa do aluno não confirmada.");
+    return generateStudentLoginAccess({ studentId: student.id, companyId: effectiveCompanyId,
+      remoteJid: `${contact.whatsapp}@s.whatsapp.net` });
   };
 
   const handleGenerateStudentAccess = async (student: Student) => {
+    if (accessBusy.current) return;
+    accessBusy.current = true;
+    const accessCompany = effectiveCompanyId;
     setAccessLoadingId(student.id);
     try {
       const creds = await requestStudentCredentials(student);
-      if (!creds) return;
+      if (!creds || accessCompanyRef.current !== accessCompany) return;
       await copyText(buildLoginMessage(student, creds));
       toast({ title: "Login copiado!", description: "Email, senha e link prontos pra colar no chat do aluno." });
       await loadData();
     } catch (err: unknown) {
       toast({ title: "Erro ao gerar acesso", description: errorMessage(err, "Tente novamente."), variant: "destructive" });
     } finally {
+      accessBusy.current = false;
       setAccessLoadingId(null);
     }
   };
 
   const handleGenerateBatchAccess = async () => {
+    if (accessBusy.current) return;
     const targets = activeWithoutAccessWithEmail;
     if (targets.length === 0) {
       toast({ title: "Nenhum aluno elegível", description: "Os ativos sem acesso precisam ter e-mail cadastrado." });
@@ -465,10 +488,13 @@ export default function StudentsManager() {
     );
     if (!proceed) return;
 
+    accessBusy.current = true;
     setBatchAccessLoading(true);
+    const accessCompany = effectiveCompanyId;
     const messages: string[] = [];
     const failures: string[] = [];
     for (const student of targets) {
+      if (accessCompanyRef.current !== accessCompany) break;
       setAccessLoadingId(student.id);
       try {
         const creds = await requestStudentCredentials(student);
@@ -479,8 +505,20 @@ export default function StudentsManager() {
     }
     setAccessLoadingId(null);
 
+    if (accessCompanyRef.current !== accessCompany) {
+      accessBusy.current = false;
+      setBatchAccessLoading(false);
+      return;
+    }
     if (messages.length > 0) {
-      await copyText(messages.join("\n\n---\n\n"));
+      try {
+        await copyText(messages.join("\n\n---\n\n"));
+      } catch (err) {
+        toast({ title: "Acessos gerados, cópia não confirmada", description: errorMessage(err, "Falha ao copiar."), variant: "destructive" });
+        accessBusy.current = false;
+        setBatchAccessLoading(false);
+        return;
+      }
     }
     if (failures.length > 0) {
       toast({
@@ -491,6 +529,7 @@ export default function StudentsManager() {
     } else {
       toast({ title: "Acessos gerados!", description: `${messages.length} mensagem(ns) copiadas para envio.` });
     }
+    accessBusy.current = false;
     setBatchAccessLoading(false);
     await loadData();
   };
@@ -498,15 +537,13 @@ export default function StudentsManager() {
   return (
     <>
       <div className="space-y-6">
+        {loading && <p role="status">Carregando alunos…</p>}
+        {loadError && <p role="alert">Não foi possível carregar todos os dados de alunos, planos ou equipe.</p>}
+        {contractReadError && <p role="alert">Não foi possível confirmar todos os dados contratuais. Falha de leitura ou nome indisponível não significa ausência de contrato.</p>}
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-4xl text-primary">ALUNOS</h1>
-              <BnitoContextButton
-                label="gestao de alunos"
-                context="Lista de alunos, status, treinador, plano, inicio de matricula, dados de cobranca e proximo passo operacional."
-                question="Como devo priorizar alunos pendentes, sem treinador, sem plano ou aguardando prescricao?"
-              />
             </div>
             <p className="text-muted-foreground font-sans">Gerencie alunos, atribua treinadores e inicie matrículas</p>
           </div>
@@ -560,58 +597,56 @@ export default function StudentsManager() {
           <Select value={filter} onValueChange={setFilter}>
             <SelectTrigger className="w-[160px] bg-card border-border"><SelectValue /></SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">Todos</SelectItem>
-              <SelectItem value="interested">Interessados</SelectItem>
-              <SelectItem value="active">Ativos</SelectItem>
-              <SelectItem value="awaiting_renewal">Aguardando Renovação</SelectItem>
-              <SelectItem value="pending">Pendentes</SelectItem>
-              <SelectItem value="inactive">Inativos</SelectItem>
+              <SelectItem value="all">Todos{countsAvailable ? ` (${counts.total})` : ""}</SelectItem>
+              {STUDENT_RECORD_STATUS_FILTERS.map(({ id, plural }) => (
+                <SelectItem key={id} value={id}>{plural}{countsAvailable ? ` (${counts.byStatus.get(id) ?? 0})` : ""}</SelectItem>
+              ))}
             </SelectContent>
           </Select>
         </div>
 
         <div className="space-y-3">
           {filtered.map(s => (
-            <Card key={s.id} className="bg-card border-border">
-              <CardContent className="pt-6 space-y-3">
+            <Card key={s.id} className="min-w-0 bg-card border-border">
+              <CardContent className="space-y-3 p-3 sm:p-6">
                 {(() => {
                   const selectedPlan = plans.find((plan) => plan.id === s.selected_plan_id);
                   const influencer = isInfluencerPlan(selectedPlan);
                   return <>
-                <div className="flex items-center justify-between">
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 mb-1">
+                <div className="flex min-w-0 flex-col gap-2 lg:flex-row lg:items-start lg:justify-between lg:gap-4">
+                  <div className="min-w-0 flex-1 space-y-1.5">
+                    <div className="flex min-w-0 items-start gap-2">
                       <button
                         type="button"
-                        className="max-w-full truncate text-left font-sans font-medium text-foreground hover:text-primary hover:underline"
+                        className="min-w-0 max-w-full text-left font-sans font-medium text-foreground [overflow-wrap:anywhere] hover:text-primary hover:underline"
                         onClick={() => navigate(`${rolePrefix}/students/${s.id}`)}
                         title="Abrir perfil do aluno"
                       >
                         {s.full_name}
                       </button>
-                      <Badge variant="outline" className={`text-xs ${statusColors[s.status]}`}>{statusLabels[s.status] || s.status}</Badge>
-                      {s.plan_name && <Badge variant="outline" className="text-xs bg-primary/10 text-primary border-primary/30">{s.plan_name}</Badge>}
+                      <AthleticClubStar studentId={s.id} companyId={effectiveCompanyId} className="shrink-0" />
+                    </div>
+                    <div className="flex min-w-0 flex-wrap gap-1.5 [&>*]:max-w-full [&>*]:[overflow-wrap:anywhere]">
+                      <Badge variant="outline" className={`text-xs ${statusColors[s.status]}`}>{studentRecordStatusLabel(s.status)}</Badge>
+                      <Badge variant="outline" className={s.currentContract?.planName ? "text-xs bg-primary/10 text-primary border-primary/30" : undefined}>
+                        {studentContractLabel(s.currentContract)}
+                      </Badge>
                       {s.status === "active" && !s.user_id && <Badge variant="outline" className="text-xs bg-destructive/10 text-destructive border-destructive/30">Sem acesso</Badge>}
                     </div>
-                    <div className="flex items-center gap-4 text-xs text-muted-foreground font-sans">
-                      {s.email && <span className="flex items-center gap-1"><Mail className="h-3 w-3" />{s.email}</span>}
-                      {(s.phone || s.whatsapp) && <span className="flex items-center gap-1"><Phone className="h-3 w-3" />{s.whatsapp || s.phone}</span>}
+                    <div className="flex min-w-0 flex-wrap gap-x-4 gap-y-1.5 text-xs text-muted-foreground font-sans">
+                      {s.email && <span className="inline-flex min-w-0 max-w-full items-start gap-1"><Mail className="mt-0.5 h-3 w-3 shrink-0" /><span className="min-w-0 [overflow-wrap:anywhere]">{s.email}</span></span>}
+                      {(s.phone || s.whatsapp) && <span className="inline-flex min-w-0 max-w-full items-start gap-1"><Phone className="mt-0.5 h-3 w-3 shrink-0" /><span className="min-w-0 [overflow-wrap:anywhere]">{s.whatsapp || s.phone}</span></span>}
                       <span>Cadastro: {format(new Date(s.created_at), "dd/MM/yyyy", { locale: ptBR })}</span>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1 ml-4">
-                    <BnitoContextButton
-                      label={`aluno ${s.full_name}`}
-                      context={`Aluno na lista. Status: ${statusLabels[s.status] || s.status}. Plano: ${s.plan_name || "sem plano"}. Treinador atribuido: ${s.assigned_trainer_id ? "sim" : "nao"}.`}
-                      question="Qual o proximo passo operacional e tecnico para este aluno?"
-                    />
+                  <div className="flex min-w-0 flex-wrap items-center gap-1 max-md:[&_button]:min-h-11 max-md:[&_button]:min-w-11">
                     <StudentChatButton studentId={s.id} studentName={s.full_name} phone={s.whatsapp || s.phone} />
-                    {s.status === "active" && !s.user_id && (
+                    {canManageStudent(s) && s.status === "active" && !s.user_id && (
                       <Button
                         variant="ghost"
                         size="icon"
                         aria-label={`Gerar login de ${s.full_name}`}
-                        title={s.email ? `Gerar login de ${s.full_name}` : "Cadastre e-mail para gerar login"}
+                        title={s.email ? `Gerar/redefinir senha de ${s.full_name}` : "Cadastre e-mail para gerar login"}
                         disabled={batchAccessLoading || accessLoadingId === s.id || !s.email}
                         onClick={() => handleGenerateStudentAccess(s)}
                       >
@@ -619,28 +654,32 @@ export default function StudentsManager() {
                       </Button>
                     )}
                     <Button variant="ghost" size="icon" aria-label={`Ver perfil de ${s.full_name}`} title={`Ver perfil de ${s.full_name}`} onClick={() => navigate(`${rolePrefix}/students/${s.id}`)}><Eye className="h-4 w-4" /></Button>
-                    <Button variant="ghost" size="icon" aria-label={`Editar ${s.full_name}`} title={`Editar ${s.full_name}`} onClick={() => openEdit(s)}><Pencil className="h-4 w-4" /></Button>
-                    <Button variant="ghost" size="icon" aria-label={`Excluir ${s.full_name}`} title={`Excluir ${s.full_name}`} onClick={() => handleDelete(s.id)} className="text-destructive hover:text-destructive"><Trash2 className="h-4 w-4" /></Button>
+                    {canManageStudent(s) && (
+                      <>
+                        <Button variant="ghost" size="icon" aria-label={`Editar ${s.full_name}`} title={`Editar ${s.full_name}`} onClick={() => openEdit(s)}><Pencil className="h-4 w-4" /></Button>
+                        <Button variant="ghost" size="icon" aria-label={`Excluir ${s.full_name}`} title={`Excluir ${s.full_name}`} onClick={() => handleDelete(s.id)} className="text-destructive hover:text-destructive"><Trash2 className="h-4 w-4" /></Button>
+                      </>
+                    )}
                   </div>
                 </div>
 
                 {/* Trainer & Plan assignment */}
-                <div className="flex flex-col sm:flex-row gap-3 pt-2 border-t border-border">
-                  <div className="flex-1 space-y-1">
-                    <Label className="text-xs font-sans text-muted-foreground">Treinador{influencer ? " (opcional)" : ""}</Label>
-                    <Select value={s.assigned_trainer_id || ""} onValueChange={v => handleAssignTrainer(s.id, v)} disabled={influencer}>
-                      <SelectTrigger className="bg-secondary border-border h-8 text-xs"><SelectValue placeholder={influencer ? "Não exigido" : "Atribuir treinador"} /></SelectTrigger>
+                {canManageStudent(s) && <div className="flex flex-col sm:flex-row gap-3 pt-2 border-t border-border">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <Label className="text-xs font-sans text-muted-foreground">{PORTFOLIO_TRAINER_LABEL}{influencer ? " (opcional)" : ""}</Label>
+                    <Select value={s[PORTFOLIO_TRAINER_COLUMN] || ""} onValueChange={v => handleAssignTrainer(s.id, v)} disabled={influencer || Boolean(assigningStudentId)}>
+                      <SelectTrigger aria-label={`Professor responsável por ${s.full_name}`} className="min-w-0 gap-2 bg-secondary border-border h-8 text-xs max-md:h-11 [&>span]:min-w-0 [&>span]:[overflow-wrap:anywhere] [&>svg]:shrink-0"><SelectValue placeholder={influencer ? "Não exigido" : "Atribuir treinador"} /></SelectTrigger>
                       <SelectContent>{trainers.map(t => <SelectItem key={t.user_id} value={t.user_id}>{t.full_name}</SelectItem>)}</SelectContent>
                     </Select>
                   </div>
-                  <div className="flex-1 space-y-1">
-                    <Label className="text-xs font-sans text-muted-foreground">Plano</Label>
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <Label className="text-xs font-sans text-muted-foreground">Plano escolhido no cadastro</Label>
                     <Select value={s.selected_plan_id || ""} onValueChange={v => handleChangePlan(s.id, v)}>
-                      <SelectTrigger className="bg-secondary border-border h-8 text-xs"><SelectValue placeholder="Selecionar plano" /></SelectTrigger>
+                      <SelectTrigger aria-label="Plano escolhido no cadastro" className="min-w-0 gap-2 bg-secondary border-border h-8 text-xs max-md:h-11 [&>span]:min-w-0 [&>span]:[overflow-wrap:anywhere] [&>svg]:shrink-0"><SelectValue placeholder="Plano escolhido no cadastro" /></SelectTrigger>
                       <SelectContent>{plans.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
                     </Select>
                   </div>
-                </div>
+                </div>}
                   </>;
                 })()}
               </CardContent>
@@ -654,12 +693,6 @@ export default function StudentsManager() {
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2 text-primary">
                 {editing ? "EDITAR ALUNO" : "NOVO ALUNO"}
-                <BnitoContextButton
-                  label="cadastro do aluno"
-                  context="Formulario do aluno com dados de contato, cobranca, status e observacoes usados para matricula e links de pagamento."
-                  question="Quais campos sao criticos para evitar problema de cobranca, matricula ou prescricao?"
-                  className="ml-auto"
-                />
               </DialogTitle>
             </DialogHeader>
             <div className="space-y-4">

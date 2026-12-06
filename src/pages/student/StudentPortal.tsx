@@ -1,64 +1,89 @@
+import { selectStudentPrescriptionEnrollment } from "@/lib/studentEnrollmentContinuity";
+import { useStudentPrescriptionPolicy } from "@/hooks/useStudentPrescriptionPolicy";
+import { useQuery } from "@tanstack/react-query";
+import { PublishedPrescriptionHistory, PublishedWorkoutDetails } from "@/components/student/PublishedPrescriptionHistory";
 import { useEffect, useState, useCallback, useMemo, useRef, Fragment, Suspense, lazy } from "react";
+import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { AthleticClubProvider, AthleticClubStar } from "@/components/AthleticClubStar";
 import { useAuth } from "@/hooks/useAuth";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { Progress } from "@/components/ui/progress";
-import { Dumbbell, Play, Clock, CheckCircle2, Circle, Loader2, LogOut, Save, CalendarDays, History, BarChart3, ArrowLeft, ExternalLink, Flame } from "lucide-react";
+import { Dumbbell, Play, Clock, CheckCircle2, Circle, Loader2, LogOut, Save, CalendarDays, History, BarChart3, ArrowLeft, LockKeyhole } from "lucide-react";
 import { format, parseISO, differenceInDays, isWithinInterval } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { useToast } from "@/hooks/use-toast";
-import { useWorkoutSession } from "@/hooks/useWorkoutSession";
+import { useWorkoutSession, type SessionSummary } from "@/hooks/useWorkoutSession";
 import { WorkoutTimer } from "@/components/student/WorkoutTimer";
 import { WorkoutSummary } from "@/components/student/WorkoutSummary";
 import { ExerciseCard } from "@/components/student/ExerciseCard";
 import { groupWorkoutExercises, WORKOUT_METHODS, type MethodId } from "@/lib/workoutMethods";
 import { StudentMethodGroup } from "@/components/student/StudentMethodGroup";
 import { PeriodizationBanner } from "@/components/student/PeriodizationBanner";
-import { WhySafetyCard } from "@/components/student/WhySafetyCard";
 import { CheckinCard } from "@/components/student/CheckinCard";
 import { PushBanner } from "@/components/student/PushBanner";
-import { WarmupGuide, type WarmupExercise } from "@/components/student/WarmupGuide";
-import { WARMUP_VIDEO_LIBRARY_NAMES } from "@/lib/warmupVideoMatches";
+import { ExerciseVideoPlayer } from "@/components/student/ExerciseVideoPlayer";
+import { useExerciseVideo } from "@/hooks/useExerciseVideo";
+import { loadPublishedPrescriptions } from "@/lib/studentPrescriptionHistory";
+import { loadStudentTrainingHistory, WORKOUT_LOG_COLUMNS } from "@/lib/studentTrainingHistory";
 import { useRestTimer } from "@/components/student/RestTimer";
 import { useWakeLock } from "@/hooks/useWakeLock";
 import { WeeklyBar } from "@/components/student/WeeklyBar";
 import { AnnouncementsBell } from "@/components/student/AnnouncementsBell";
 import { StudentHome } from "@/components/student/StudentHome";
-import { EditorialPageHeader } from "@/components/EditorialPageHeader";
+import { StudentHistory } from "@/components/student/StudentHistory";
+import { StudentPortalNavigation, studentSpring, type StudentPrimaryView } from "@/components/student/StudentPortalNavigation";
+import { useTheme } from "@/contexts/ThemeContext";
+import bnMark from "@/assets/bn-mark-transparent.png";
+import "./student-linen.css";
+import { PersonalThemeIconToggle } from "@/components/PersonalThemeToggle";
 import { businessDateYmd } from "@/lib/businessDate";
 import { PlatformAdSlot } from "@/components/PlatformAdSlot";
-import { WorkoutHeader } from "@/components/student/WorkoutHeader";
 import { WeeklyGoalEditor } from "@/components/student/WeeklyGoalEditor";
-import { resolveActiveWorkoutInCycles, resolveWorkoutForCycleWeek, type ResolvedWeekContext, type StoredWeeklyExercisePrescription } from "@/lib/weeklyStrengthPeriodization";
-import { collectTrainedDaysForWeek } from "@/lib/studentWeek";
+import { hasIndividualWeeklyPrescription, resolveActiveWorkoutInCycles, resolveWorkoutForCycleWeek, type ResolvedWeekContext, type StoredWeeklyExercisePrescription } from "@/lib/weeklyStrengthPeriodization";
+import { currentWeekIndex } from "@/lib/periodization";
+import { StudentWeekSelector } from "@/components/student/StudentWeekSelector";
+import { collectTrainedDates, collectTrainedDaysForWeek, mergeTrainingLogsForDisplay, upsertCompletedWorkoutSession } from "@/lib/studentWeek";
+import { readStudentCardioSports, readStudentNutritionPlan } from "@/components/student/studentPlanReads";
 
 import { CycleFeedbackBanner } from "@/components/student/CycleFeedbackBanner";
+import {usePublishedInstrumentState} from '@/hooks/usePublishedInstrument';
+import VersionedFormFields from '@/components/VersionedFormFields';
+import {validateFormAnswers} from '@/lib/formDefinitions';
 import { calculateStreak } from "@/lib/streakCalculator";
 import type { Gender } from "@/components/student/BodyMeasurements";
 import { Megaphone, Activity } from "lucide-react";
-import { AnimatePresence, motion } from "framer-motion";
+import { motion, useReducedMotion } from "framer-motion";
 import { filterMaterializedWorkouts, orderWorkoutsByPrescription } from "@/lib/workoutPresence";
 import { canonicalizeWorkoutLogBatchRows } from "@/lib/workoutLogBatch";
 import {
   inferExtraSetsFromPersistedLogs,
   mergeWorkoutDraftLogs,
   readWorkoutUiDraft,
-  reconcileWorkoutLogResponse,
+  reconcileWorkoutLogBatchResponse,
+  discardConflictedWorkoutLogDeletions,
   removeAndRenumberWorkoutSet,
   resolveWorkoutResumeTarget,
   workoutUiDraftKey,
-  writeWorkoutUiDraft,
   workoutLogTombstoneKey,
+  writeWorkoutUiDraft,
+  type MutableWorkoutSetLog,
+  type PersistedWorkoutSetIdentity,
+  type WorkoutExerciseSetDefinition,
 } from "@/lib/workoutDraft";
 import { emitBenitoProductEvent } from "@/lib/benitoProductEvents";
 import { resolveWorkoutSelectionAfterReload } from "@/lib/studentWorkoutReload";
-import { selectCurrentPlanCycleWindow, selectPreferredVisibleCycle, selectPrescriptionEnrollment } from "@/lib/prescriptionSchedule";
+import { selectPreferredVisibleCycle, selectStudentWorkoutCycleWindow, selectStudentDigitalContinuity } from "@/lib/prescriptionSchedule";
 import { recordAppPerformanceSample } from "@/lib/appPerformanceTelemetry";
+import { projectPrescriptionCoverage } from "@/lib/prescriptionCoverage";
+import { createWorkoutLogSaveQueue, saveWorkoutLogBatchIfCurrent, type WorkoutLogSaveResult } from "@/lib/workoutLogPersistence";
+import { normalizeSetType } from "@/lib/setTypes";
+import { isWorkoutLogAwaitingConfirmation, shouldSaveWorkoutLog, workoutLogForDate } from "@/lib/workoutLogRequest";
 
 const StatsCharts = lazy(() => import("@/components/student/StatsCharts").then((module) => ({ default: module.StatsCharts })));
 const VolumeInsights = lazy(() => import("@/components/student/VolumeInsights").then((module) => ({ default: module.VolumeInsights })));
@@ -73,9 +98,39 @@ const AnnouncementsFeed = lazy(() => import("@/components/student/AnnouncementsF
 const BodyMeasurements = lazy(() => import("@/components/student/BodyMeasurements").then((module) => ({ default: module.BodyMeasurements })));
 
 
-type ActiveView = "home" | "treino" | "stats" | "calendario" | "atividades" | "avisos" | "medidas" | "nutricao" | "corrida" | "natacao" | "ciclismo" | "integracoes";
+type ActiveView = StudentPrimaryView | "stats" | "calendario" | "atividades" | "avisos" | "medidas" | "integracoes";
 const MAX_EXTRA_SETS = 5;
 const STALE_ACTIVE_SESSION_MESSAGE = "Há uma sessão ativa que não está mais na sua ficha. Encerre essa sessão antes de iniciar outro treino.";
+
+// Exportado somente para o teste integrado do fluxo de conclusão.
+// eslint-disable-next-line react-refresh/only-export-components
+export async function runStudentPortalWorkoutCompletion<TSession>({
+  saveCurrentLogs,
+  finishSession,
+  onCompleted,
+}: {
+  saveCurrentLogs: () => Promise<WorkoutLogSaveResult>;
+  finishSession: () => Promise<TSession | null>;
+  onCompleted: (session: TSession) => void;
+}): Promise<
+  | { status: "save_failed"; reason: Extract<WorkoutLogSaveResult, { ok: false }>["reason"] }
+  | { status: "finish_failed" }
+  | { status: "completed"; session: TSession }
+> {
+  let saveResult = await saveCurrentLogs();
+  // Finalizar is the most sensitive moment of the flow. The log RPC is
+  // idempotent, so one extra attempt absorbs a transient 4G/Wi-Fi failure
+  // without duplicating series or moving the session forward prematurely.
+  if (saveResult.ok === false && saveResult.reason === "rpc_error") {
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    saveResult = await saveCurrentLogs();
+  }
+  if (saveResult.ok === false) return { status: "save_failed", reason: saveResult.reason };
+  const session = await finishSession();
+  if (!session) return { status: "finish_failed" };
+  onCompleted(session);
+  return { status: "completed", session };
+}
 
 
 interface WorkoutExercise {
@@ -95,6 +150,7 @@ interface WorkoutExercise {
   rir?: string | null;
   weekly_instruction?: string | null;
   weekly_prescription?: StoredWeeklyExercisePrescription[];
+  set_types?: string[];
   youtube_video_id?: string | null;
   thumbnail_url?: string | null;
 }
@@ -111,12 +167,18 @@ interface WorkoutData {
 
 interface Cycle {
   id: string;
+  enrollment_id?: string | null;
+  student_id?: string | null;
+  company_id?: string | null;
   cycle_number: number;
   start_date: string;
   end_date: string;
   status: string;
+  superseded_by_cycle_id?: string | null;
   objective?: string | null;
   duration_weeks?: number | null;
+  delivery_status?: string | null;
+  prescription_cleared_at?: string | null;
   workouts: WorkoutData[];
 }
 
@@ -137,20 +199,93 @@ interface WorkoutLog {
   client_updated_at?: string;
   dirty?: boolean;
   deleted?: boolean;
+  deleted_from_client_updated_at?: string | null;
+  renumbered_at?: string;
+}
+
+// Shared with the React integration test for in-flight deletion and reopening.
+// eslint-disable-next-line react-refresh/only-export-components
+export function useStudentPortalExtraSetReconciliation({
+  selectedWorkout,
+  persistedLogs,
+  draftLogs,
+  draftReady,
+  todayStr,
+  setExtraSets,
+  extraSetsWorkoutRef,
+  extraSetsByWorkoutRef,
+}: {
+  selectedWorkout: { id: string; exercises: WorkoutExerciseSetDefinition[] } | null;
+  persistedLogs: PersistedWorkoutSetIdentity[];
+  draftLogs: Record<string, MutableWorkoutSetLog>;
+  draftReady: boolean;
+  todayStr: string;
+  setExtraSets: Dispatch<SetStateAction<Record<number, number>>>;
+  extraSetsWorkoutRef: MutableRefObject<string | null>;
+  extraSetsByWorkoutRef: MutableRefObject<Record<string, Record<number, number>>>;
+}) {
+  useEffect(() => {
+    if (!selectedWorkout || !draftReady) return;
+    const workoutId = selectedWorkout.id;
+    // Pending tombstones hide old ACKs only in the UI projection. Keep the
+    // authoritative rows intact so a rejected deletion can restore its count.
+    const allLogs = mergeTrainingLogsForDisplay<MutableWorkoutSetLog & PersistedWorkoutSetIdentity>(
+      persistedLogs,
+      Object.entries(draftLogs).filter(([key, log]) => {
+        const tombstone = draftLogs[workoutLogTombstoneKey(key)];
+        // Reload may retain a server copy beside its pending tombstone. It is
+        // not the shifted insert, and must not undo that tombstone in the view.
+        return !(tombstone?.deleted === true && log.id && log.id === tombstone.id);
+      }).map(([, log]) => ({ ...log, session_date: log.session_date ?? todayStr })),
+      todayStr,
+    );
+    const inferred = inferExtraSetsFromPersistedLogs(allLogs, workoutId, selectedWorkout.exercises, todayStr);
+    setExtraSets(current => {
+      const previousWorkoutId = extraSetsWorkoutRef.current;
+      if (previousWorkoutId && previousWorkoutId !== workoutId) {
+        extraSetsByWorkoutRef.current[previousWorkoutId] = current;
+      }
+      const cached = extraSetsByWorkoutRef.current[workoutId]
+        ?? (previousWorkoutId === workoutId ? current : {});
+      const merged = { ...inferred };
+      for (const [index, count] of Object.entries(cached)) {
+        const exerciseIndex = Number(index);
+        merged[exerciseIndex] = Math.min(MAX_EXTRA_SETS, Math.max(merged[exerciseIndex] || 0, count));
+      }
+      extraSetsWorkoutRef.current = workoutId;
+      extraSetsByWorkoutRef.current[workoutId] = merged;
+      const currentKeys = Object.keys(current);
+      const mergedKeys = Object.keys(merged);
+      if (currentKeys.length === mergedKeys.length
+        && mergedKeys.every(key => current[Number(key)] === merged[Number(key)])) return current;
+      return merged;
+    });
+  }, [persistedLogs, draftLogs, draftReady, selectedWorkout, todayStr, setExtraSets, extraSetsWorkoutRef, extraSetsByWorkoutRef]);
 }
 
 export default function StudentPortal() {
-  const { user, signOut } = useAuth();
+  const { user, signOut, companyId: authCompanyId } = useAuth();
+  const userScope = `${user?.id ?? ""}:${authCompanyId ?? ""}`;
   const { toast } = useToast();
   const [activeView, setActiveView] = useState<ActiveView>("home");
+  const { settings: themeSettings } = useTheme();
+  const reducedMotion = useReducedMotion() ?? false;
+
+  useEffect(() => {
+    if (document.scrollingElement) document.scrollingElement.scrollTop = 0;
+  }, [activeView]);
   const [studentId, setStudentId] = useState<string | null>(null);
   const [studentName, setStudentName] = useState("");
   const [companyId, setCompanyId] = useState<string | null>(null);
+  const [studentIsInactive, setStudentIsInactive] = useState(false);
   const [gender, setGender] = useState<Gender | null>(null);
   const [cycles, setCycles] = useState<Cycle[]>([]);
+  const [coverage, setCoverage] = useState<ReturnType<typeof projectPrescriptionCoverage> | null>(null);
+  const [digitalContinuation, setDigitalContinuation] = useState<{ cycleId: string; enrollmentEndDate: string } | null>(null);
   const [selectedCycle, setSelectedCycle] = useState<Cycle | null>(null);
   const [selectedWorkoutId, setSelectedWorkoutId] = useState<string | null>(null);
-  const [videoModal, setVideoModal] = useState<{ type: "path" | "url" | "loading" | "unavailable"; value: string; title: string } | null>(null);
+  const [selectedWeekStart, setSelectedWeekStart] = useState<number | null>(null);
+  const { video: videoModal, openVideo: openVideoForExercise, closeVideo } = useExerciseVideo();
   // Feedback pós-treino — persiste no painel; WhatsApp é um canal adicional.
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [feedbackText, setFeedbackText] = useState("");
@@ -158,30 +293,219 @@ export default function StudentPortal() {
   const [feedbackWorkoutTitle, setFeedbackWorkoutTitle] = useState("");
   const [feedbackSessionId, setFeedbackSessionId] = useState<string | null>(null);
   const [sendingFeedback, setSendingFeedback] = useState(false);
+  const {published:feedbackDefinition,loaded:feedbackDefinitionLoaded,error:feedbackDefinitionError}=usePublishedInstrumentState(companyId,'workout_feedback');
+  const [feedbackInstrumentAnswers,setFeedbackInstrumentAnswers]=useState<Record<string,unknown>>({});
   const [loading, setLoading] = useState(true);
   const [contentLoading, setContentLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [loadedUserScope, setLoadedUserScope] = useState<string | null>(null);
+  const loadRequestId = useRef(0);
+  const currentUserScope = useRef(userScope);
+  currentUserScope.current = userScope;
+  const dataUserScope = useRef<string | null>(null);
   const [expandedExercise, setExpandedExercise] = useState<number | null>(null);
-  const [warmupOpen, setWarmupOpen] = useState(false);
-  const [logs, setLogs] = useState<Record<string, WorkoutLog>>({});
+  const [dailyLogs, setDailyLogs] = useState<Record<string, WorkoutLog>>({});
+  const [priorSessionLogs, setPriorSessionLogs] = useState<Record<string, WorkoutLog>>({});
+  const [logsRestoredKey, setLogsRestoredKey] = useState<string | null>(null);
+  const dailyLogsRef = useRef<Record<string, WorkoutLog>>({});
+  const priorSessionLogsRef = useRef<Record<string, WorkoutLog>>({});
+  const workoutLogSaveQueueRef = useRef(createWorkoutLogSaveQueue());
   const [previousLogs, setPreviousLogs] = useState<Record<string, WorkoutLog>>({});
   const [savingLogs, setSavingLogs] = useState(false);
+  const [finishingWorkout, setFinishingWorkout] = useState(false);
+  const finishingWorkoutRef = useRef(false);
   const [enrollmentInfo, setEnrollmentInfo] = useState<{ plan_name: string; start_date: string; end_date: string } | null>(null);
   const [allLogs, setAllLogs] = useState<any[]>([]);
-  const [studentGoals, setStudentGoals] = useState<any[]>([]);
   const [extraSets, setExtraSets] = useState<Record<number, number>>({});
   const [workoutSessions, setWorkoutSessions] = useState<any[]>([]);
   const [workoutFeedbacks, setWorkoutFeedbacks] = useState<any[]>([]);
   const [weeklyGoal, setWeeklyGoal] = useState<number>(3);
   const [activeEnrollmentId, setActiveEnrollmentId] = useState<string | null>(null);
-  const [warmupVideoExercises, setWarmupVideoExercises] = useState<WarmupExercise[]>([]);
   // Prescrições por modalidade (abas condicionais): nutrição + esportes de cardio existentes.
-  const [hasNutrition, setHasNutrition] = useState(false);
-  const [runningSports, setRunningSports] = useState<Set<string>>(new Set());
+  const [calendarWorkout, setCalendarWorkout] = useState<{ workoutId: string; date: string } | null>(null);
+  const [preferredCyclePrescriptionCleared, setPreferredCyclePrescriptionCleared] = useState(false);
+
+  const commitDailyLogs = useCallback((updater: (current: Record<string, WorkoutLog>) => Record<string, WorkoutLog>) => {
+    const next = updater(dailyLogsRef.current);
+    dailyLogsRef.current = next;
+    setDailyLogs(next);
+    return next;
+  }, []);
   
 
   const todayStr = businessDateYmd();
+  const dailyLogsBackupKey = studentId ? `sett_logs_${studentId}_${todayStr}` : null;
+  const awaitingPrescription = !studentIsInactive && !(coverage?.reliable && selectedCycle && coverage.currentWorkoutCycleIds.includes(selectedCycle.id));
+  const expiredContinuation = Boolean((selectedCycle?.end_date && selectedCycle.end_date < todayStr) || (digitalContinuation?.enrollmentEndDate && digitalContinuation.enrollmentEndDate < todayStr));
+  const prescriptionPolicy = useStudentPrescriptionPolicy(
+    loadedUserScope === userScope && !loadError && user?.id && studentId && companyId
+      && (!authCompanyId || authCompanyId === companyId)
+      ? { userId: user.id, studentId, companyId } : null,
+  );
+  const hasDigitalContinuity = Boolean((!expiredContinuation || prescriptionPolicy.allowContinuity) && !studentIsInactive && digitalContinuation && digitalContinuation.cycleId === selectedCycle?.id
+    && selectedCycle?.workouts.length);
+  const awaitingDigitalPrescription = awaitingPrescription || expiredContinuation;
+  const workoutUnavailable = awaitingDigitalPrescription && !hasDigitalContinuity;
+  const lastPublishedCycle = cycles.filter(cycle => cycle.workouts.length > 0 && cycle.end_date < todayStr)
+    .sort((a, b) => b.end_date.localeCompare(a.end_date))[0];
 
-  const session = useWorkoutSession(studentId, companyId);
+
+  const portalReady = loadedUserScope === userScope && !loadError && Boolean(studentId && companyId)
+    && (!authCompanyId || authCompanyId === companyId) && !studentIsInactive;
+  const sectionScope = [userScope, studentId, companyId, todayStr] as const;
+  const nutritionAvailability = useQuery({
+    queryKey: ["student-portal-nutrition", ...sectionScope],
+    enabled: portalReady,
+    retry: false,
+    queryFn: async () => {
+      const [plans, anamnese] = await Promise.allSettled([
+        readStudentNutritionPlan(studentId!, todayStr),
+        supabase.from("student_anamneses").select("wants_nutrition, has_nutritionist").eq("student_id", studentId!).maybeSingle(),
+      ]);
+      if (plans.status === "fulfilled" && plans.value) return true;
+      if (anamnese.status === "fulfilled" && !anamnese.value.error && anamnese.value.data?.wants_nutrition && anamnese.value.data?.has_nutritionist) return true;
+      if (plans.status === "rejected" || anamnese.status === "rejected" || anamnese.value.error) {
+        throw new Error("Disponibilidade do Nutri não confirmada");
+      }
+      return false;
+    },
+  });
+  const cardioAvailability = useQuery({
+    queryKey: ["student-portal-cardio", ...sectionScope],
+    enabled: portalReady && !preferredCyclePrescriptionCleared,
+    retry: false,
+    queryFn: () => readStudentCardioSports(studentId!, todayStr),
+  });
+  const goalQuery = useQuery({
+    queryKey: ["student-portal-goals", ...sectionScope],
+    enabled: portalReady && activeView === "calendario",
+    retry: false,
+    queryFn: async () => {
+      const { data, error } = await supabase.from("student_goals")
+        .select("id, target_date, title, kind, status, description, metric")
+        .eq("student_id", studentId!).order("target_date");
+      if (error) throw error;
+      return data ?? [];
+    },
+  });
+  const feedbackHistory = useQuery({
+    queryKey: ["student-portal-feedback", ...sectionScope],
+    enabled: portalReady && activeView === "calendario",
+    retry: false,
+    queryFn: async () => {
+      const { data, error } = await supabase.from("workout_feedback")
+        .select("id, workout_session_id, notes, trainer_reply, trainer_replied_at, trainer_reply_author_name")
+        .eq("student_id", studentId!).order("created_at", { ascending: false }).limit(50);
+      if (error) throw error;
+      return data ?? [];
+    },
+  });
+  const mediaIds = useMemo(() => [...new Set(cycles.flatMap(cycle =>
+    cycle.workouts.flatMap(workout => workout.exercises.map(exercise => exercise.exercise_id).filter(Boolean))
+  ))].sort(), [cycles]);
+  const exerciseMedia = useQuery({
+    queryKey: ["student-portal-media", ...sectionScope, mediaIds],
+    enabled: portalReady && activeView === "treino" && mediaIds.length > 0,
+    retry: false,
+    queryFn: async () => {
+      const { data, error } = await supabase.from("exercise_library")
+        .select("id, video_url, video_path, youtube_video_id, thumbnail_url").in("id", mediaIds);
+      if (error) throw error;
+      return new Map((data ?? []).map(row => [row.id, row]));
+    },
+  });
+  const calendarSelection = calendarWorkout && resolveActiveWorkoutInCycles(cycles, calendarWorkout.workoutId);
+  const historicalWorkout = useQuery({
+    queryKey: ["student-portal-calendar-workout", ...sectionScope, calendarWorkout?.workoutId],
+    enabled: portalReady && activeView === "calendario" && Boolean(calendarWorkout)
+      && calendarSelection?.kind !== "resolved",
+    retry: false,
+    queryFn: async () => {
+      const { prescriptions } = await loadPublishedPrescriptions(supabase, {
+        userId: user!.id, studentId: studentId!, companyId: companyId!, today: todayStr,
+      }, 0, undefined, calendarWorkout!.workoutId);
+      for (const cycle of prescriptions) {
+        const workout = cycle.workouts.find(item => item.id === calendarWorkout!.workoutId);
+        if (workout) return { cycle, workout };
+      }
+      return null;
+    },
+  });
+  const session = useWorkoutSession(studentId, companyId, { discoverRemote: portalReady });
+  const activeSessionDate = session.activeSession?.sessionDate ?? todayStr;
+  const isPriorDaySession = activeSessionDate !== todayStr;
+  const activeSessionId = session.activeSession?.id;
+  const activeSessionWorkoutId = session.activeSession?.workoutId;
+  const sessionStartedAt = session.activeSession?.startedAt ?? 0;
+  const sessionStartedOn = new Date(sessionStartedAt);
+  const sessionDateUnverified = Boolean(activeSessionId && !session.activeSession?.sessionDate
+    && (!Number.isFinite(sessionStartedOn.getTime()) || businessDateYmd(sessionStartedOn) !== todayStr));
+  const sessionAlreadyCompleted = Boolean(isPriorDaySession && activeSessionWorkoutId && workoutSessions.some(row =>
+    row.id !== activeSessionId && row.workout_id === activeSessionWorkoutId && row.session_date === activeSessionDate
+    && row.status === "completed" && Date.parse(row.completed_at ?? "") > sessionStartedAt));
+  const sessionNeedsReview = sessionAlreadyCompleted || sessionDateUnverified;
+  const needsSessionLogRead = Boolean(portalReady && activeSessionId && (session.isRemoteSession || isPriorDaySession)
+    && !sessionNeedsReview);
+  const sessionLogScope = needsSessionLogRead ? `${userScope}:${activeSessionId}:${activeSessionDate}` : null;
+  const [hydratedSessionLogScope, setHydratedSessionLogScope] = useState<string | null>(null);
+  const resumedLogQuery = useQuery({
+    queryKey: ["student-portal-resumed-logs", ...sectionScope, activeSessionId, activeSessionDate],
+    enabled: needsSessionLogRead,
+    retry: false,
+    queryFn: async () => {
+      const { data, error } = await supabase.from("workout_logs").select(WORKOUT_LOG_COLUMNS)
+        .eq("student_id", studentId!).eq("workout_id", activeSessionWorkoutId!).eq("session_date", activeSessionDate);
+      if (error || (data ?? []).some(row => row.workout_id !== activeSessionWorkoutId || row.session_date !== activeSessionDate)) {
+        throw new Error("Séries da sessão não confirmadas");
+      }
+      return data ?? [];
+    },
+  });
+  const priorBackupKey = studentId && isPriorDaySession && activeSessionId
+    ? `sett_resumed_logs_${studentId}_${activeSessionId}_${activeSessionDate}` : null;
+  const logsBackupKey = priorBackupKey ?? dailyLogsBackupKey;
+  const logs = isPriorDaySession ? priorSessionLogs : dailyLogs;
+  const logsRef = isPriorDaySession ? priorSessionLogsRef : dailyLogsRef;
+  const commitPriorSessionLogs = useCallback((updater: (current: Record<string, WorkoutLog>) => Record<string, WorkoutLog>) => {
+    const next = updater(priorSessionLogsRef.current);
+    priorSessionLogsRef.current = next;
+    setPriorSessionLogs(next);
+    return next;
+  }, []);
+  const commitLogs = isPriorDaySession ? commitPriorSessionLogs : commitDailyLogs;
+  const waitingForSessionLogs = Boolean(sessionLogScope && hydratedSessionLogScope !== sessionLogScope);
+  const activeSessionWriteBlocked = sessionNeedsReview || waitingForSessionLogs;
+  const currentSessionLogScope = useRef("");
+  const writeScope = `${userScope}:${studentId ?? ""}:${activeSessionId ?? ""}:${activeSessionDate}`;
+  currentSessionLogScope.current = writeScope;
+  useEffect(() => {
+    if (!sessionLogScope || !resumedLogQuery.data) return;
+    const serverLogs = Object.fromEntries(resumedLogQuery.data.map(row => [
+      `${row.workout_id}-${row.exercise_index}-${row.set_number}`, row,
+    ]));
+    const belongsToSession = (log: WorkoutLog) => log.workout_id === activeSessionWorkoutId
+      && (!log.session_date || log.session_date === activeSessionDate);
+    if (priorBackupKey) {
+      let draft: Record<string, WorkoutLog> = {};
+      try {
+        const priorDayKey = `sett_logs_${studentId}_${activeSessionDate}`;
+        const raw = localStorage.getItem(priorBackupKey) ?? localStorage.getItem(priorDayKey);
+        if (raw) draft = Object.fromEntries(Object.entries(JSON.parse(raw) as Record<string, WorkoutLog>)
+          .filter(([, log]) => belongsToSession(log)));
+      } catch { /* An unreadable local backup cannot replace server data. */ }
+      commitPriorSessionLogs(() => mergeWorkoutDraftLogs(serverLogs, draft));
+    } else {
+      commitDailyLogs(current => {
+        const entries = Object.entries(current);
+        const other = Object.fromEntries(entries.filter(([, log]) => !belongsToSession(log)));
+        const draft = Object.fromEntries(entries.filter(([, log]) => belongsToSession(log)));
+        return { ...other, ...mergeWorkoutDraftLogs(serverLogs, draft) };
+      });
+    }
+    setHydratedSessionLogScope(sessionLogScope);
+  }, [sessionLogScope, resumedLogQuery.data, activeSessionWorkoutId, activeSessionDate, priorBackupKey,
+    studentId, commitDailyLogs, commitPriorSessionLogs]);
+
   const activeWorkoutResolution = useMemo(
     () => resolveActiveWorkoutInCycles(cycles, session.activeSession?.workoutId ?? null),
     [cycles, session.activeSession?.workoutId],
@@ -193,14 +517,41 @@ export default function StudentPortal() {
     : activeWorkoutResolution.kind === "resolved"
       ? activeWorkoutResolution.workout
       : selectedCycle?.workouts.find(w => w.id === selectedWorkoutId) || selectedCycle?.workouts[0] || null;
+  const workoutDate = useMemo(() => isPriorDaySession ? parseISO(activeSessionDate) : undefined, [activeSessionDate, isPriorDaySession]);
+  const currentCycleWeek = selectedWorkoutCycle
+    ? currentWeekIndex(selectedWorkoutCycle.start_date, selectedWorkoutCycle.duration_weeks || 6, workoutDate) + 1
+    : 1;
+  const effectiveWeekStart = selectedWeekStart && selectedWeekStart <= (selectedWorkoutCycle?.duration_weeks || 6)
+    ? selectedWeekStart
+    : currentCycleWeek;
+  const selectedWeek = effectiveWeekStart;
   const selectedWorkout = useMemo(
     () => resolveWorkoutForCycleWeek(
       selectedWorkoutBase,
       selectedWorkoutCycle?.start_date,
       selectedWorkoutCycle?.duration_weeks,
+      workoutDate,
+      selectedWeek,
     ),
-    [selectedWorkoutBase, selectedWorkoutCycle?.start_date, selectedWorkoutCycle?.duration_weeks],
+    [selectedWorkoutBase, selectedWorkoutCycle?.start_date, selectedWorkoutCycle?.duration_weeks, workoutDate, selectedWeek],
   );
+  const comparisonLogs = useMemo(() => {
+    if (!isPriorDaySession) return previousLogs;
+    const beforeSession: Record<string, WorkoutLog> = {};
+    for (const log of allLogs) {
+      if (!log.session_date || log.session_date >= activeSessionDate) continue;
+      const key = `${log.workout_id}-${log.exercise_index}-${log.set_number}`;
+      if ((beforeSession[key]?.session_date ?? "") < log.session_date) beforeSession[key] = log;
+    }
+    return beforeSession;
+  }, [isPriorDaySession, previousLogs, allLogs, activeSessionDate]);
+  const hasWeeklyPrescriptions = hasIndividualWeeklyPrescription(selectedWorkoutBase?.exercises);
+
+  const displayedWorkoutCycleId = selectedWorkoutCycle?.id;
+  useEffect(() => {
+    if (!displayedWorkoutCycleId) return;
+    setSelectedWeekStart(null);
+  }, [displayedWorkoutCycleId, isPriorDaySession]);
   const startBlockedReason = hasUnresolvedActiveSession
     ? STALE_ACTIVE_SESSION_MESSAGE
     : session.activeSession?.workoutId && selectedWorkout && session.activeSession.workoutId !== selectedWorkout.id
@@ -235,18 +586,19 @@ export default function StudentPortal() {
       if (target.source === "active_session") {
         setSelectedWorkoutId(null);
         setExpandedExercise(null);
-        setActiveView("treino");
+        if (!session.isRemoteSession) setActiveView("treino");
       }
       return;
     }
-    setSelectedCycle(cycle);
+    if (target.source === "draft" && cycle.id !== selectedCycle?.id) return;
     setSelectedWorkoutId(target.workoutId);
     setExpandedExercise(target.expandedExercise);
     extraSetsWorkoutRef.current = target.workoutId;
     extraSetsByWorkoutRef.current[target.workoutId] = target.extraSets;
     setExtraSets(target.extraSets);
-    setActiveView("treino");
-  }, [cycles, loading, session.activeSession?.workoutId, session.isHydrated, workoutUiDraftStorageKey]);
+    if (!session.isRemoteSession) setActiveView("treino");
+  }, [cycles, loading, selectedCycle?.id, session.activeSession?.workoutId, session.isHydrated,
+    session.isRemoteSession, workoutUiDraftStorageKey]);
 
   useEffect(() => {
     if (!session.isHydrated || workoutUiRestoredKeyRef.current !== workoutUiDraftStorageKey) return;
@@ -262,39 +614,24 @@ export default function StudentPortal() {
     } catch { /* quota/private mode */ }
   }, [activeView, expandedExercise, extraSets, selectedCycle?.id, selectedWorkoutId, session.isHydrated, workoutUiDraftStorageKey]);
 
-  // Em um aparelho novo não há rascunho de UI. O maior set_number persistido
-  // hoje reconstrói as séries extras de cada exercício, sempre limitado a 5.
-  useEffect(() => {
-    if (!selectedWorkout) return;
-    const workoutId = selectedWorkout.id;
-    const inferred = inferExtraSetsFromPersistedLogs(allLogs, workoutId, selectedWorkout.exercises, todayStr);
-    setExtraSets(current => {
-      const previousWorkoutId = extraSetsWorkoutRef.current;
-      if (previousWorkoutId && previousWorkoutId !== workoutId) {
-        extraSetsByWorkoutRef.current[previousWorkoutId] = current;
-      }
-      const cached = extraSetsByWorkoutRef.current[workoutId]
-        ?? (previousWorkoutId === workoutId ? current : {});
-      const merged = { ...inferred };
-      for (const [index, count] of Object.entries(cached)) {
-        const exerciseIndex = Number(index);
-        merged[exerciseIndex] = Math.min(MAX_EXTRA_SETS, Math.max(merged[exerciseIndex] || 0, count));
-      }
-      extraSetsWorkoutRef.current = workoutId;
-      extraSetsByWorkoutRef.current[workoutId] = merged;
-      const currentKeys = Object.keys(current);
-      const mergedKeys = Object.keys(merged);
-      if (currentKeys.length === mergedKeys.length
-        && mergedKeys.every(key => current[Number(key)] === merged[Number(key)])) return current;
-      return merged;
-    });
-  }, [allLogs, selectedWorkout, todayStr]);
+  useStudentPortalExtraSetReconciliation({
+    selectedWorkout,
+    persistedLogs: allLogs,
+    draftLogs: logs,
+    draftReady: isPriorDaySession ? !waitingForSessionLogs : !!dailyLogsBackupKey && logsRestoredKey === dailyLogsBackupKey,
+    todayStr: activeSessionDate,
+    setExtraSets,
+    extraSetsWorkoutRef,
+    extraSetsByWorkoutRef,
+  });
 
   const { activeRest, startRest, clearRest } = useRestTimer();
 
+  const invalidateLoad = useCallback(() => { ++loadRequestId.current; }, []);
   useEffect(() => {
-    if (user?.id) loadStudentData();
-  }, [user?.id]);
+    if (user?.id) void loadStudentData();
+    return invalidateLoad;
+  }, [user?.id, authCompanyId, invalidateLoad]);
 
   const recordLoadPerformance = (metric: "shell_ready" | "content_ready") => {
     if (recordedPerformanceMetrics.current.has(metric)) return;
@@ -307,31 +644,48 @@ export default function StudentPortal() {
     });
   };
 
-  // Provas/metas alvo do aluno (exibidas no calendário).
-  useEffect(() => {
-    if (!studentId) return;
-    (supabase as any)
-      .from("student_goals")
-      .select("id, target_date, title, kind, status, description, metric")
-      .eq("student_id", studentId)
-      .order("target_date")
-      .then(({ data }: any) => setStudentGoals(data || []));
-  }, [studentId]);
-
   const loadStudentData = async () => {
+    if (currentUserScope.current !== userScope) return;
+    const requestId = ++loadRequestId.current;
+    const userId = user?.id;
+    if (!userId) return;
+    const isStale = () => requestId !== loadRequestId.current || currentUserScope.current !== userScope;
+    const read = async <T,>(query: T): Promise<Awaited<T>> => {
+      const result = await query;
+      if (isStale()) throw new Error("Obsolete portal request");
+      if ((result as { error?: unknown }).error) throw new Error("Portal read unavailable");
+      return result;
+    };
+    if (dataUserScope.current !== userScope) {
+      dataUserScope.current = userScope;
+      setStudentId(null); setCompanyId(null); setStudentName("");
+      setCycles([]); setSelectedCycle(null); setSelectedWorkoutId(null);
+      setEnrollmentInfo(null); setActiveEnrollmentId(null);
+      setAllLogs([]); setWorkoutSessions([]); setWorkoutFeedbacks([]); setCalendarWorkout(null);
+      commitDailyLogs(() => ({})); commitPriorSessionLogs(() => ({}));
+      setHydratedSessionLogScope(null); setPreviousLogs({});
+      setExtraSets({}); extraSetsWorkoutRef.current = null; extraSetsByWorkoutRef.current = {};
+      setActiveView("home");
+    }
+    setLoadError(false);
+    setCoverage(null);
+    setDigitalContinuation(null);
+    const businessToday = parseISO(todayStr);
     performanceStartedAt.current = performance.now();
     performanceCompanyId.current = null;
     recordedPerformanceMetrics.current.clear();
     setLoading(true);
     setContentLoading(true);
+    setPreferredCyclePrescriptionCleared(false);
     try {
-    const { data: student } = await supabase
+    const { data: student } = await read(supabase
       .from("students")
-      .select("id, full_name, company_id, weekly_workout_goal, gender")
-      .eq("user_id", user!.id)
-      .maybeSingle();
+      .select("id, full_name, company_id, weekly_workout_goal, gender, status")
+      .eq("user_id", userId)
+      .maybeSingle());
 
     if (!student) {
+      setStudentId(null); setCompanyId(null);
       setContentLoading(false);
       return;
     }
@@ -339,37 +693,38 @@ export default function StudentPortal() {
     setStudentId(student.id);
     setStudentName(student.full_name);
     setCompanyId(student.company_id);
+    const inactive = ["inactive", "cancelled", "archived"].includes((student as any).status);
+    setStudentIsInactive(inactive);
     setGender((student as any).gender === "male" || (student as any).gender === "female" ? (student as any).gender : null);
     setWeeklyGoal((student as any).weekly_workout_goal || 3);
-    // O shell real do portal (cabeçalho + identidade) já pode ser exibido
-    // enquanto as prescrições e o histórico terminam de carregar.
-    setLoading(false);
+    // O conteúdo só fica disponível após confirmar todas as leituras.
     recordLoadPerformance("shell_ready");
 
-    // Detecta quais prescrições existem para mostrar as abas condicionais (nutrição/corrida/natação/ciclismo).
-    // RLS já permite o aluno ler nutrition_plans e running_plans próprios.
-    {
-      const [{ data: nutritionRows }, { data: runs }, { data: anamnese }] = await Promise.all([
-        (supabase as any).from("nutrition_plans").select("id, start_date, end_date").eq("student_id", student.id),
-        (supabase as any).from("running_plans").select("sport, start_date, end_date").eq("student_id", student.id),
-        (supabase as any).from("student_anamneses").select("wants_nutrition, has_nutritionist").eq("student_id", student.id).maybeSingle(),
-      ]);
-      const isVisibleToday = (row: any) => (!row.start_date || row.start_date <= todayStr) && (!row.end_date || row.end_date >= todayStr);
-      setHasNutrition((nutritionRows ?? []).some(isVisibleToday) || (!!(anamnese as any)?.wants_nutrition && !!(anamnese as any)?.has_nutritionist));
-      const sports = new Set<string>();
-      (runs ?? []).filter(isVisibleToday).forEach((r: any) => { if (r.sport) sports.add(String(r.sport).toLowerCase()); });
-      setRunningSports(sports);
+    if (inactive) {
+      setCycles([]);
+      setSelectedCycle(null);
+      setSelectedWorkoutId(null);
+      setEnrollmentInfo(null);
+      setActiveEnrollmentId(null);
+      setContentLoading(false);
+      recordLoadPerformance("content_ready");
+      return;
     }
 
-
-    const { data: enrollmentRows } = await supabase
+    const { data: enrollmentRows } = await read(supabase
       .from("enrollments")
-      .select("id, start_date, end_date, plan_id, status, created_at")
+      .select("id, student_id, company_id, start_date, end_date, training_start_date, plan_id, status, created_at, carried_over_cycle_id")
       .eq("student_id", student.id)
-      .in("status", ["active", "awaiting_training", "awaiting_renewal"])
+      .eq("company_id", student.company_id)
       .order("created_at", { ascending: false })
-      .limit(10);
-    const enrollment = selectPrescriptionEnrollment((enrollmentRows || []) as any[]);
+      .limit(1000));
+    // Never infer continuity from a possibly truncated history.
+    if ((enrollmentRows?.length ?? 0) >= 1000) throw new Error("Histórico de matrículas excede o limite de leitura segura.");
+    const enrollment = selectStudentPrescriptionEnrollment((enrollmentRows || []) as any[], { today: businessToday, expectedStudentId: student.id, expectedCompanyId: student.company_id });
+    if (!enrollment) {
+      setActiveEnrollmentId(null); setEnrollmentInfo(null);
+      setCycles([]); setSelectedCycle(null); setSelectedWorkoutId(null);
+    }
 
     let planDurationDays = 42;
     let cycleDurationDays = 42;
@@ -380,11 +735,11 @@ export default function StudentPortal() {
       let planName = "Plano";
       const planId = (enrollment as any).plan_id;
       if (planId) {
-        const { data: planRow } = await supabase
+        const { data: planRow } = await read(supabase
           .from("plans")
           .select("name, duration_days, duration_weeks, cycle_duration_days")
           .eq("id", planId)
-          .maybeSingle();
+          .maybeSingle());
         if ((planRow as any)?.name) planName = (planRow as any).name;
         planDurationDays = Math.max(
           1,
@@ -401,105 +756,141 @@ export default function StudentPortal() {
       });
     }
 
-    {
-      const { data: warmupLibraryData } = await (supabase as any)
-        .from("exercise_library")
-        .select("id, name, muscle_group, video_url, video_path, youtube_video_id, thumbnail_url")
-        .in("name", WARMUP_VIDEO_LIBRARY_NAMES);
-      setWarmupVideoExercises((warmupLibraryData || []).map((lib: any) => ({
-        exercise_id: lib.id,
-        exercise_name: lib.name,
-        muscle_group: lib.muscle_group || "",
-        video_url: lib.video_url || null,
-        video_path: lib.video_path || null,
-        youtube_video_id: lib.youtube_video_id ?? null,
-        thumbnail_url: lib.thumbnail_url ?? null,
-      })));
-    }
-
     // O portal nunca mistura ciclos de matrículas históricas. Se não existir
     // matrícula ativa, não há uma agenda corrente para exibir.
     if (enrollment) {
       // O cast mantém compatibilidade com o tipo local legado da tabela.
-      const { data: cyclesData } = await (supabase as any)
+      const cycleSelect = "id, enrollment_id, student_id, company_id, cycle_number, start_date, end_date, status, superseded_by_cycle_id, objective, duration_weeks, delivery_status, superseded_at, prescription_cleared_at, prescribed_offline_at, prescribed_offline_by, prescribed_offline_note";
+      const { data: cyclesData } = await read((supabase as any)
         .from("training_cycles")
-        .select("id, cycle_number, start_date, end_date, status, superseded_by_cycle_id, objective, duration_weeks, delivery_status")
+        .select(cycleSelect)
         .eq("enrollment_id", enrollment.id)
-        .order("cycle_number");
+        .eq("student_id", student.id)
+        .eq("company_id", student.company_id)
+        .order("cycle_number"));
+      const carriedOverCycleId = (enrollment as any).carried_over_cycle_id;
+      const { data: carriedOverCycle } = carriedOverCycleId
+        ? await read((supabase as any)
+          .from("training_cycles")
+          .select(cycleSelect)
+          .eq("id", carriedOverCycleId)
+          .eq("student_id", student.id)
+          .eq("company_id", student.company_id)
+          .maybeSingle())
+        : { data: null };
 
-      if (cyclesData && cyclesData.length > 0) {
-        const visibleCycles = cyclesData.filter((cycle) => cycle.status !== "superseded" && !cycle.superseded_by_cycle_id);
+      if (!(cyclesData?.length || carriedOverCycle)) {
+        setCoverage(projectPrescriptionCoverage({ enrollment, cycles: [], expectedStudentId: student.id,
+          expectedCompanyId: student.company_id, today: todayStr, planDurationDays, cycleDurationDays }));
+        setCycles([]); setSelectedCycle(null); setSelectedWorkoutId(null);
+      }
+      if ((cyclesData && cyclesData.length > 0) || carriedOverCycle) {
+        const visibleCycles = (cyclesData || []).filter((cycle) => cycle.enrollment_id === enrollment.id && cycle.student_id === student.id && cycle.company_id === student.company_id && ["active", "completed", "pending"].includes(cycle.status) && !cycle.superseded_by_cycle_id && !cycle.superseded_at);
+        const visibleCycleIds = new Set(visibleCycles.map((cycle) => cycle.id));
+        if (
+          carriedOverCycle
+          && carriedOverCycle.id === carriedOverCycleId
+          && carriedOverCycle.student_id === student.id
+          && carriedOverCycle.company_id === student.company_id
+          && !visibleCycleIds.has(carriedOverCycle.id)
+          && ["active", "completed", "pending"].includes(carriedOverCycle.status)
+          && !carriedOverCycle.superseded_at
+          && !carriedOverCycle.superseded_by_cycle_id
+        ) {
+          visibleCycles.push(carriedOverCycle);
+        }
         const workoutsData = visibleCycles.length > 0
-          ? (await supabase
+          ? (await read(supabase
             .from("workouts")
-            .select("id, name, title, description, exercises, cycle_id, day_of_week, sort_order")
+            .select("id, name, title, description, exercises, cycle_id, day_of_week, sort_order, company_id, superseded_at, superseded_by_revision_id, student_profile_archive_event_id")
+            .or(`company_id.eq.${student.company_id},company_id.is.null`)
+            .is("student_profile_archive_event_id", null)
+            .is("superseded_by_revision_id", null)
             .is("superseded_at", null)
-            .in("cycle_id", visibleCycles.map(c => c.id))).data
+            .in("cycle_id", visibleCycles.map(c => c.id)))).data
           : [];
 
-        const allMaterializedWorkouts = filterMaterializedWorkouts(workoutsData || []);
+        // Legacy null company is inherited only through a verified owned cycle.
+        const allowedCycleIds = new Set(visibleCycles.map(cycle => cycle.id));
+        const allMaterializedWorkouts = filterMaterializedWorkouts(workoutsData || []).filter(workout =>
+          (workout.company_id === student.company_id || workout.company_id === null) && allowedCycleIds.has(workout.cycle_id)
+          && !workout.superseded_at && !workout.superseded_by_revision_id && !workout.student_profile_archive_event_id);
         const workoutCycleIds = new Set(allMaterializedWorkouts.map((workout) => workout.cycle_id));
-        const schedulableCycles = selectCurrentPlanCycleWindow(
-          visibleCycles.map((cycle) => ({ ...cycle, has_workouts: workoutCycleIds.has(cycle.id) })),
-          planDurationDays,
-          cycleDurationDays,
+        const currentCoverage = projectPrescriptionCoverage({
+          enrollment,
+          cycles: visibleCycles.map(cycle => ({ ...cycle,
+            has_usable_workouts: !cycle.prescription_cleared_at && workoutCycleIds.has(cycle.id) })),
+          expectedStudentId: student.id, expectedCompanyId: student.company_id,
+          today: todayStr, planDurationDays, cycleDurationDays,
+        });
+        setCoverage(currentCoverage);
+        const { cycles: operationalCycles, preferredCycle } = selectStudentWorkoutCycleWindow(
+          visibleCycles.filter(cycle => cycle.enrollment_id === enrollment.id).map((cycle) => ({ ...cycle, has_workouts: !cycle.prescription_cleared_at && workoutCycleIds.has(cycle.id) })),
+          {
+            carriedOverCycle: carriedOverCycle && visibleCycles.includes(carriedOverCycle)
+              ? { ...carriedOverCycle, has_workouts: !carriedOverCycle.prescription_cleared_at && workoutCycleIds.has(carriedOverCycle.id) }
+              : null,
+            expectedStudentId: student.id,
+            expectedCompanyId: student.company_id,
+            planDurationDays,
+            cycleDurationDays,
+            today: businessToday,
+            enrollment,
+          },
         );
+        // The workout window already validates carry-over eligibility. It can
+        // provide execution continuity without covering the renewed schedule.
+        const carriedOverContinuation = preferredCycle
+          && preferredCycle.id === carriedOverCycleId
+          && preferredCycle.enrollment_id !== enrollment.id
+          ? preferredCycle : null;
+        const continuation = selectStudentDigitalContinuity(
+          (cyclesData || []).map(cycle => ({ ...cycle, has_usable_workouts: workoutCycleIds.has(cycle.id) })),
+          { enrollment, expectedStudentId: student.id, expectedCompanyId: student.company_id, today: businessToday, allowExpiredEnrollment: true },
+        ) ?? carriedOverContinuation;
+        const schedulableCycles = continuation && !operationalCycles.some(cycle => cycle.id === continuation.id)
+          ? [...operationalCycles, continuation] : operationalCycles;
         const schedulableCycleIds = new Set(schedulableCycles.map((cycle) => cycle.id));
         const materializedWorkouts = allMaterializedWorkouts.filter((workout) => schedulableCycleIds.has(workout.cycle_id));
 
-        const exerciseIds = new Set<string>();
-        materializedWorkouts.forEach(w => {
-          const exs = (w.exercises as unknown as WorkoutExercise[]) || [];
-          exs.forEach(ex => { if (ex.exercise_id) exerciseIds.add(ex.exercise_id); });
-        });
-
-        const videoMap: Record<string, { video_url: string | null; video_path: string | null; youtube_video_id: string | null; thumbnail_url: string | null }> = {};
-        if (exerciseIds.size > 0) {
-          const { data: libraryData } = await (supabase as any)
-            .from("exercise_library")
-            .select("id, video_url, video_path, youtube_video_id, thumbnail_url")
-            .in("id", Array.from(exerciseIds));
-          if (libraryData) {
-            libraryData.forEach((lib: any) => {
-              videoMap[lib.id] = { video_url: lib.video_url, video_path: lib.video_path, youtube_video_id: lib.youtube_video_id ?? null, thumbnail_url: lib.thumbnail_url ?? null };
-            });
-          }
-        }
-
         const enriched: Cycle[] = schedulableCycles.map(c => {
-          const cycleWorkouts = orderWorkoutsByPrescription(materializedWorkouts
-            .filter(w => w.cycle_id === c.id)
-            .map(w => ({
-              id: w.id,
-              title: w.title || w.name || "Treino",
-              description: w.description,
-              day_of_week: (w as any).day_of_week as number | null,
-              sort_order: (w as any).sort_order as number | null,
-              exercises: ((w.exercises as unknown as WorkoutExercise[]) || []).map(ex => ({
-                ...ex,
-                video_url: (ex.video_url && ex.video_url.trim()) || videoMap[ex.exercise_id]?.video_url || null,
-                video_path: (ex.video_path && ex.video_path.trim()) || videoMap[ex.exercise_id]?.video_path || null,
-                youtube_video_id: (ex as any).youtube_video_id || videoMap[ex.exercise_id]?.youtube_video_id || null,
-                thumbnail_url: (ex as any).thumbnail_url || videoMap[ex.exercise_id]?.thumbnail_url || null,
-              })),
-            })))
-            .map((workout) => resolveWorkoutForCycleWeek(
-              workout,
-              c.start_date,
-              (c as any).duration_weeks,
-            ) || workout);
+          const isFutureCycle = Boolean(c.start_date && c.start_date > businessDateYmd());
+          const cycleWorkouts = c.prescription_cleared_at || isFutureCycle
+            ? []
+            : orderWorkoutsByPrescription(materializedWorkouts
+              .filter(w => w.cycle_id === c.id)
+              .map(w => ({
+                id: w.id,
+                title: w.title || w.name || "Treino",
+                description: w.description,
+                day_of_week: (w as any).day_of_week as number | null,
+                sort_order: (w as any).sort_order as number | null,
+                exercises: (w.exercises as unknown as WorkoutExercise[]) || [],
+              })))
+              .map((workout) => resolveWorkoutForCycleWeek(
+                workout,
+                c.start_date,
+                (c as any).duration_weeks,
+              ) || workout);
           return { ...c, workouts: cycleWorkouts };
         });
         setCycles(enriched);
 
-        const today = new Date();
-        const chosen = selectPreferredVisibleCycle(
-          enriched.map((cycle) => ({ ...cycle, has_workouts: cycle.workouts.length > 0 })),
+        const today = businessToday;
+        const chosenId = continuation?.id ?? preferredCycle?.id;
+        const chosen = enriched.find((cycle) => cycle.id === chosenId) ?? selectPreferredVisibleCycle(
+          enriched.map((cycle) => ({ ...cycle, has_workouts: !cycle.prescription_cleared_at && cycle.workouts.length > 0 })),
           today,
         );
+        setPreferredCyclePrescriptionCleared(Boolean(chosen?.prescription_cleared_at));
         setSelectedCycle(chosen);
-        // P6 — marca a prescrição como vista assim que o aluno abre o ciclo escolhido.
-        if (chosen?.id && (chosen as any).delivery_status !== "viewed") {
+        if (continuation && chosen?.id === continuation.id && chosen.workouts.length) {
+          setDigitalContinuation({ cycleId: chosen.id, enrollmentEndDate: enrollment.end_date });
+        }
+        // Marca como vista somente uma prescrição com conteúdo e vigência atual.
+        if (currentCoverage.hasCurrentWorkout && chosen?.id && currentCoverage.currentWorkoutCycleIds.includes(chosen.id)
+          && chosen.workouts.length > 0 && chosen.start_date <= todayStr
+          && chosen.end_date >= todayStr && (chosen as any).delivery_status !== "viewed") {
           void (supabase as any).rpc("mark_training_cycle_viewed", { _cycle_id: chosen.id });
         }
         const todayDow = new Date().getDay();
@@ -509,71 +900,47 @@ export default function StudentPortal() {
           todayDow,
         ));
 
-        const workoutIds = materializedWorkouts.map(w => w.id);
-        if (workoutIds.length > 0) {
-          const [
-            { data: logsData },
-            { data: sessionsData },
-            { data: feedbackData },
-          ] = await Promise.all([
-            supabase
-              .from("workout_logs")
-              .select("id, workout_id, exercise_index, set_number, weight, reps_done, session_date, set_type, rpe, completed, revision, updated_at, created_at, client_updated_at")
-              .eq("student_id", student.id)
-              .in("workout_id", workoutIds),
-            supabase
-              .from("workout_sessions")
-              .select("id, workout_id, session_date, duration_seconds, total_volume, total_sets_completed, total_sets_prescribed, completed_at")
-              .eq("student_id", student.id)
-              .in("workout_id", workoutIds),
-            supabase
-              .from("workout_feedback")
-              .select("id, workout_session_id, notes, trainer_reply, trainer_replied_at, trainer_reply_author_name")
-              .eq("student_id", student.id)
-              .order("created_at", { ascending: false })
-              .limit(50),
-          ]);
-
-          if (sessionsData) setWorkoutSessions(sessionsData);
-          if (feedbackData) setWorkoutFeedbacks(feedbackData);
-
-          if (logsData) {
-            setAllLogs(logsData);
-            const todayLogMap: Record<string, WorkoutLog> = {};
-            const prevLogMap: Record<string, WorkoutLog> = {};
-            const grouped: Record<string, any[]> = {};
-
-            logsData.forEach((l: any) => {
-              const key = `${l.workout_id}-${l.exercise_index}-${l.set_number}`;
-              if (!grouped[key]) grouped[key] = [];
-              grouped[key].push(l);
-            });
-
-            Object.entries(grouped).forEach(([key, entries]) => {
-              entries.sort((a, b) => (b.session_date || "").localeCompare(a.session_date || ""));
-              const todayEntry = entries.find(e => e.session_date === todayStr);
-              if (todayEntry) todayLogMap[key] = todayEntry;
-              const prevEntry = entries.find(e => e.session_date !== todayStr);
-              if (prevEntry) prevLogMap[key] = prevEntry;
-            });
-
-            // Token refreshes and conflict recovery can reload data while a set is
-            // being edited. Keep dirty local checks/cargas until their CAS save is
-            // acknowledged instead of replacing them with an older server snapshot.
-            setLogs((current) => mergeWorkoutDraftLogs(todayLogMap, current));
-            setPreviousLogs(prevLogMap);
-          }
-        }
       }
     }
+    const { logs: logsData, sessions: sessionsData } = await loadStudentTrainingHistory(
+      supabase, student.id, student.company_id ? { companyId: student.company_id } : undefined,
+    );
+    if (isStale()) return;
+    setWorkoutSessions(sessionsData);
+    setAllLogs(logsData);
+    const todayLogMap: Record<string, WorkoutLog> = {};
+    const prevLogMap: Record<string, WorkoutLog> = {};
+    const grouped: Record<string, WorkoutLog[]> = {};
+
+    logsData.forEach((log) => {
+      const key = `${log.workout_id}-${log.exercise_index}-${log.set_number}`;
+      if (!grouped[key]) grouped[key] = [];
+      grouped[key].push(log);
+    });
+
+    Object.entries(grouped).forEach(([key, entries]) => {
+      entries.sort((a, b) => (b.session_date || "").localeCompare(a.session_date || ""));
+      const todayEntry = entries.find(e => e.session_date === todayStr);
+      if (todayEntry) todayLogMap[key] = todayEntry;
+      const prevEntry = entries.find(e => e.session_date !== todayStr);
+      if (prevEntry) prevLogMap[key] = prevEntry;
+    });
+
+    // Keep pending local changes when reloading server revisions.
+    commitDailyLogs((current) => mergeWorkoutDraftLogs(todayLogMap, current));
+    setPreviousLogs(prevLogMap);
     setContentLoading(false);
     recordLoadPerformance("content_ready");
-    } catch (err) {
-      console.error("Erro ao carregar dados do aluno:", err);
+    } catch {
+      if (isStale()) return;
+      setLoadError(true);
       setContentLoading(false);
-      toast({ title: "Erro ao carregar seus dados", description: "Tente recarregar a página.", variant: "destructive" });
+      toast({ title: "Erro ao carregar seus dados", description: "Use Tentar novamente para repetir a consulta.", variant: "destructive" });
     } finally {
-      setLoading(false);
+      if (!isStale()) {
+        setLoadedUserScope(userScope);
+        setLoading(false);
+      }
     }
   };
 
@@ -581,19 +948,24 @@ export default function StudentPortal() {
     `${workoutId}-${exIdx}-${setNum}`;
 
   const updateLog = (exIdx: number, setNum: number, field: string, value: number | string | boolean) => {
-    if (!selectedWorkout) return;
+    if (!selectedWorkout || activeSessionWriteBlocked) return;
     const workoutId = selectedWorkout.id;
     const key = getLogKey(workoutId, exIdx, setNum);
-    setLogs(prev => {
+    const editDate = activeSessionDate;
+    commitLogs(prev => {
+      const current = workoutLogForDate(prev[key] || {} as WorkoutLog, editDate);
       const next = {
         ...prev,
         [key]: {
-          ...prev[key],
+          ...current,
           workout_id: workoutId,
           exercise_index: exIdx,
           set_number: setNum,
-          weight: prev[key]?.weight ?? null,
-          reps_done: prev[key]?.reps_done ?? null,
+          weight: current.weight ?? null,
+          reps_done: current.reps_done ?? null,
+          set_type: normalizeSetType(
+            current.set_type || selectedWorkout.exercises[exIdx]?.set_types?.[setNum - 1],
+          ),
           [field]: value,
           client_updated_at: new Date().toISOString(),
           dirty: true,
@@ -601,8 +973,8 @@ export default function StudentPortal() {
       };
       // iOS pode suspender a PWA antes de React executar um effect ou pagehide.
       // Grave cada edição imediatamente; o autosave remoto continua em paralelo.
-      if (studentId) {
-        try { localStorage.setItem(`sett_logs_${studentId}_${todayStr}`, JSON.stringify(next)); } catch { /* quota/private mode */ }
+      if (logsBackupKey) {
+        try { localStorage.setItem(logsBackupKey, JSON.stringify(next)); } catch { /* quota/private mode */ }
       }
       return next;
     });
@@ -640,7 +1012,7 @@ export default function StudentPortal() {
     const currentExtra = extraSets[exIdx] || 0;
     if (total <= 1 || currentExtra <= 0 || setNum <= baseSets) return;
 
-    setLogs(prev => removeAndRenumberWorkoutSet(
+    commitLogs(prev => removeAndRenumberWorkoutSet(
       prev, workoutId, exIdx, setNum, total, new Date().toISOString(),
     ));
 
@@ -652,30 +1024,42 @@ export default function StudentPortal() {
     });
   };
 
-  const saveCurrentLogs = async (opts?: { silent?: boolean }) => {
-    if (!selectedWorkout || !studentId) return;
+  const saveCurrentLogs = async (opts?: { silent?: boolean; notifyConflict?: boolean }) => {
+    if (!selectedWorkout || !studentId || activeSessionWriteBlocked) return { ok: false, reason: "not_ready" } as const;
     const silent = opts?.silent === true;
     if (!silent) setSavingLogs(true);
     const workoutId = selectedWorkout.id;
+    const requestedStudentId = studentId;
+    const requestedDate = activeSessionDate;
+    const requestedExercises = selectedWorkout.exercises;
+
+    return workoutLogSaveQueueRef.current.run(async (): Promise<WorkoutLogSaveResult> => {
+    try {
+    if (currentSessionLogScope.current !== writeScope) return { ok: false, reason: "not_ready" };
+    if (silent && Object.values(logsRef.current).some(log => isWorkoutLogAwaitingConfirmation(log, workoutId, requestedDate))) {
+      return { ok: false, reason: "conflict" };
+    }
     // Inclui séries marcadas como concluídas mesmo sem carga/reps (ex.: peso corporal, abdominal).
-    const logsToSave = Object.values(logs).filter(l =>
-      l.workout_id === workoutId
-      && (l.deleted === true || l.weight > 0 || l.reps_done > 0 || l.completed)
-      && (l.dirty === true || !l.id)
-    );
+    // A leitura acontece somente quando chega a vez desta gravação, depois que
+    // qualquer autosave anterior já atualizou as revisões em logsRef.
+    const logsToSave = Object.values(logsRef.current)
+      .filter(log => shouldSaveWorkoutLog(log, workoutId, requestedDate, !silent))
+      .map(log => ({ ...log, session_date: log.session_date ?? requestedDate }));
 
     let hadError = false;
     // O índice identifica a série; base_revision impede que um autosave antigo
     // atualize essa série depois de outro aparelho já ter salvo uma revisão nova.
     const rows = logsToSave.map(log => ({
-      student_id: studentId,
+      student_id: requestedStudentId,
       workout_id: log.workout_id,
       exercise_index: log.exercise_index,
       set_number: log.set_number,
-      session_date: todayStr,
+      session_date: log.session_date,
       weight: log.weight ?? 0,
       reps_done: log.reps_done ?? 0,
-      set_type: log.set_type || 'normal',
+      set_type: normalizeSetType(
+        log.set_type || requestedExercises[log.exercise_index]?.set_types?.[log.set_number - 1],
+      ),
       rpe: log.rpe || null,
       completed: log.completed || false,
       base_revision: log.revision ?? null,
@@ -686,27 +1070,30 @@ export default function StudentPortal() {
     if (canonicalBatch.error) {
       console.error("Lote de séries rejeitado antes do envio:", canonicalBatch.error);
       if (!silent) {
-        setSavingLogs(false);
         toast({ title: "As séries não foram salvas", description: "Recarregue o treino e tente novamente.", variant: "destructive" });
       }
-      return;
+      return { ok: false, reason: "validation_error" } as const;
     }
     const canonicalRows = canonicalBatch.rows;
+    let failureReason: Extract<WorkoutLogSaveResult, { ok: false }>["reason"] | null = null;
     if (canonicalRows.length > 0) {
-      const sentByKey = new Map(canonicalRows.filter(row => !row.deleted).map(row => [getLogKey(row.workout_id, row.exercise_index, row.set_number), row]));
       // RPC com compare-and-swap por revisão: outro dispositivo não pode ser
       // sobrescrito por um autosave baseado numa versão antiga.
-      let error: any = null;
-      let result: any = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const res = await (supabase as any).rpc("save_workout_logs_if_current", { _rows: canonicalRows });
-        error = res.error;
-        result = res.data;
-        if (!error) break;
-        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+      const persistence = await saveWorkoutLogBatchIfCurrent({
+        rows: canonicalRows,
+        save: async () => {
+          const response = await (supabase as any).rpc("save_workout_logs_if_current", { _rows: canonicalRows });
+          return { data: response.data, error: response.error };
+        },
+      });
+      if (currentSessionLogScope.current !== writeScope) return { ok: false, reason: "not_ready" };
+      if (persistence.reason === "rpc_error") {
+        hadError = true;
+        failureReason = "rpc_error";
+        console.error("Erro ao salvar carga.");
       }
-      if (error) { hadError = true; console.error("Erro ao salvar carga:", error); }
       else {
+        const result = persistence.data;
         const allSavedRows = (Array.isArray(result?.saved) ? result.saved : [])
           .filter((row: WorkoutLog | null) => !!row?.workout_id);
         const deletedRows = allSavedRows.filter((row: WorkoutLog) => row.deleted === true);
@@ -715,28 +1102,18 @@ export default function StudentPortal() {
         const deletionConflict = rawConflicts.some((row: WorkoutLog & { requested_deleted?: boolean }) => row?.requested_deleted === true);
         const conflictRows = rawConflicts
           .filter((row: WorkoutLog | null) => !!row?.workout_id);
-        if (rawConflicts.length > 0) hadError = true;
+        if (persistence.reason === "conflict") { hadError = true; failureReason = "conflict"; }
         const authoritativeRows = [...savedRows, ...conflictRows] as WorkoutLog[];
         if (deletionConflict) {
           // Não permita que um reload imediato reaplique a transação local que
           // acabou de perder o CAS para uma edição mais nova de outro aparelho.
-          if (logsBackupKey) localStorage.removeItem(logsBackupKey);
+          const recovered = commitLogs(prev => discardConflictedWorkoutLogDeletions(prev, logsToSave, conflictRows));
+          try {
+            if (logsBackupKey) localStorage.setItem(logsBackupKey, JSON.stringify(recovered));
+          } catch { /* quota/private mode */ }
           await loadStudentData();
         } else {
-          setLogs(prev => {
-            const next = { ...prev };
-            for (const deletedRow of deletedRows) {
-              const key = getLogKey(deletedRow.workout_id, deletedRow.exercise_index, deletedRow.set_number);
-              delete next[workoutLogTombstoneKey(key)];
-            }
-            for (const serverRow of authoritativeRows) {
-              const key = getLogKey(serverRow.workout_id, serverRow.exercise_index, serverRow.set_number);
-              const current = next[key];
-              const sent = sentByKey.get(key);
-              next[key] = reconcileWorkoutLogResponse(current, sent, serverRow);
-            }
-            return next;
-          });
+          commitLogs(prev => reconcileWorkoutLogBatchResponse(prev, logsToSave, allSavedRows, conflictRows));
           setAllLogs((prev) => {
             const keyOf = (r: any) => `${r.workout_id}|${r.exercise_index}|${r.set_number}|${r.session_date}`;
             const map = new Map((prev || []).map((r: any) => [keyOf(r), r]));
@@ -745,7 +1122,7 @@ export default function StudentPortal() {
             return Array.from(map.values());
           });
         }
-        if (rawConflicts.length > 0 && silent) {
+        if (rawConflicts.length > 0 && silent && opts?.notifyConflict !== false) {
           toast({
             title: "Treino atualizado em outro dispositivo",
             description: "Mantivemos a versão mais recente para evitar perder progresso.",
@@ -753,39 +1130,53 @@ export default function StudentPortal() {
         }
       }
     }
-    if (!silent) setSavingLogs(false);
-    if (silent) return; // autosave: sem toast para não poluir
-    if (hadError) {
+    const outcome: WorkoutLogSaveResult = failureReason
+      ? { ok: false, reason: failureReason }
+      : { ok: true, reason: canonicalRows.length > 0 ? "saved" : "no_changes" };
+    if (silent) return outcome; // autosave: sem toast para não poluir
+    if (failureReason === "conflict") {
+      toast({ title: "Treino atualizado em outro dispositivo", description: "Revise as séries atualizadas antes de salvar novamente.", variant: "destructive" });
+    } else if (hadError) {
       toast({ title: "Algumas cargas não foram salvas", description: "Verifique sua conexão e tente novamente.", variant: "destructive" });
     } else {
       toast({ title: "Cargas salvas!" });
     }
+    return outcome;
+    } catch {
+      if (!silent) {
+        toast({ title: "Não foi possível confirmar as cargas", description: "Tente salvar novamente.", variant: "destructive" });
+      }
+      return { ok: false, reason: "rpc_error" };
+    } finally {
+      if (!silent) setSavingLogs(false);
+    }
+    });
   };
 
   // ---- Autosave + backup local dos logs do dia (resiliência a wifi ruim / reload) ----
-  const logsBackupKey = studentId ? `sett_logs_${studentId}_${todayStr}` : null;
   const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const logsRestoredKeyRef = useRef<string | null>(null);
 
   // Backup local a cada mudança. Espera o restore deste aluno/dia para não
   // sobrescrever um rascunho offline com a versão antiga recém-lida do banco.
   useEffect(() => {
-    if (logsRestoredKeyRef.current !== logsBackupKey) return;
+    if (isPriorDaySession ? waitingForSessionLogs : logsRestoredKeyRef.current !== dailyLogsBackupKey) return;
     if (!logsBackupKey || Object.keys(logs).length === 0) return;
     try { localStorage.setItem(logsBackupKey, JSON.stringify(logs)); } catch { /* quota */ }
-  }, [logs, logsBackupKey]);
+  }, [logs, logsBackupKey, dailyLogsBackupKey, isPriorDaySession, waitingForSessionLogs]);
 
   // Restaura, uma vez após o load, entradas locais que o banco não trouxe (edições offline).
   useEffect(() => {
-    if (loading || !logsBackupKey || logsRestoredKeyRef.current === logsBackupKey) return;
-    logsRestoredKeyRef.current = logsBackupKey;
+    if (loading || !dailyLogsBackupKey || logsRestoredKeyRef.current === dailyLogsBackupKey) return;
+    logsRestoredKeyRef.current = dailyLogsBackupKey;
     try {
-      const raw = localStorage.getItem(logsBackupKey);
+      const raw = localStorage.getItem(dailyLogsBackupKey);
       if (!raw) return;
       const local = JSON.parse(raw) as Record<string, WorkoutLog>;
-      setLogs(prev => mergeWorkoutDraftLogs(prev, local));
+      commitDailyLogs(prev => mergeWorkoutDraftLogs(prev, local));
     } catch { /* ignore */ }
-  }, [loading, logsBackupKey]);
+    finally { setLogsRestoredKey(dailyLogsBackupKey); }
+  }, [commitDailyLogs, loading, dailyLogsBackupKey]);
 
   // Autosave com debounce (silencioso) — o atleta não depende mais de lembrar de salvar.
   useEffect(() => {
@@ -830,40 +1221,6 @@ export default function StudentPortal() {
     };
   }, [activeView, expandedExercise, extraSets, logs, logsBackupKey, selectedCycle?.id, selectedWorkoutId, workoutUiDraftStorageKey]);
 
-  const getStoragePublicUrl = (path: string) => {
-    const { data } = supabase.storage.from("exercises-videos").getPublicUrl(path);
-    return data.publicUrl;
-  };
-
-  const getEmbedUrl = (url: string) => {
-    if (url.includes("youtube.com/watch")) {
-      const vid = new URL(url).searchParams.get("v");
-      return vid ? `https://www.youtube.com/embed/${vid}` : url;
-    }
-    if (url.includes("youtu.be/")) {
-      const vid = url.split("youtu.be/")[1]?.split("?")[0];
-      return vid ? `https://www.youtube.com/embed/${vid}` : url;
-    }
-    return url;
-  };
-
-  const openVideoForExercise = async (ex: WorkoutExercise) => {
-    if (ex.video_path) { setVideoModal({ type: "path", value: getStoragePublicUrl(ex.video_path), title: ex.exercise_name }); return; }
-    if (ex.video_url) { setVideoModal({ type: "url", value: ex.video_url, title: ex.exercise_name }); return; }
-    if (ex.youtube_video_id) { setVideoModal({ type: "url", value: `https://www.youtube.com/watch?v=${ex.youtube_video_id}`, title: ex.exercise_name }); return; }
-    // Sem vídeo gravado → puxa um vídeo do YouTube pelo nome do exercício (resolvido/cacheado no servidor).
-    setVideoModal({ type: "loading", value: "", title: ex.exercise_name });
-    const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(ex.exercise_name + " execução técnica")}`;
-    try {
-      const { data } = await supabase.functions.invoke("youtube-exercise-video", { body: { exercise_id: ex.exercise_id, name: ex.exercise_name } });
-      const vid = (data as any)?.video_id as string | null;
-      if (vid) setVideoModal({ type: "url", value: `https://www.youtube.com/watch?v=${vid}`, title: ex.exercise_name });
-      else setVideoModal({ type: "unavailable", value: searchUrl, title: ex.exercise_name });
-    } catch {
-      setVideoModal({ type: "unavailable", value: searchUrl, title: ex.exercise_name });
-    }
-  };
-
   const getOverallProgress = () => {
     if (!enrollmentInfo || !enrollmentInfo.start_date || !enrollmentInfo.end_date) return 0;
     const today = new Date();
@@ -889,29 +1246,92 @@ export default function StudentPortal() {
   const getWorkoutLabel = (index: number) => String.fromCharCode(65 + index);
 
   const handleStartSession = async () => {
-    if (!selectedWorkout) return;
+    if (!selectedWorkout || session.isActive) return;
+    if (workoutUnavailable) {
+      toast({ title: "Aguardando prescrição", description: "Não há treino publicado para o período atual. Fale com sua equipe.", variant: "destructive" });
+      return;
+    }
     if (startBlockedReason) {
       emitBenitoProductEvent({ source: "student_workout", action: "start_blocked" });
       toast({ title: "Sessão ativa em andamento", description: startBlockedReason, variant: "destructive" });
       return;
     }
-    await session.startSession(selectedWorkout.id);
+    const operationScope = userScope;
+    const result = await session.startSession(selectedWorkout.id);
+    if (currentUserScope.current !== operationScope) return;
+    if (result?.ok === false && result.reason === "duplicate_open_sessions") {
+      toast({
+        title: "Há mais de uma sessão aberta",
+        description: "Peça à sua equipe para revisar as sessões em aberto antes de iniciar outro treino.",
+        variant: "destructive",
+      });
+      return;
+    }
+    if (result?.ok === false && result.reason === "conflict") {
+      toast({ title: "Não foi possível abrir outra sessão", description: "Se houver um treino em andamento, retome a sessão nesta tela.", variant: "destructive" });
+      return;
+    }
+    if (result?.ok !== true) {
+      toast({ title: "Não foi possível iniciar o treino", description: "O início não foi confirmado. Tente novamente.", variant: "destructive" });
+      return;
+    }
     emitBenitoProductEvent({ source: "student_workout", action: "started" });
     toast({ title: "Treino iniciado!", description: "O cronômetro está rodando." });
   };
 
   const handleFinishSession = async () => {
-    if (!selectedWorkout) return;
-    await saveCurrentLogs();
+    if (!selectedWorkout || finishingWorkoutRef.current || activeSessionWriteBlocked) return;
+    finishingWorkoutRef.current = true;
+    setFinishingWorkout(true);
+
+    try {
 
     const previousBestWeights: Record<string, number> = {};
+    const unknownPreviousExercises = new Set<number>();
     selectedWorkout.exercises.forEach((ex, idx) => {
-      const exLogs = allLogs.filter((l: any) => l.workout_id === selectedWorkout.id && l.exercise_index === idx && l.session_date !== todayStr);
-      const maxW = exLogs.reduce((max: number, l: any) => Math.max(max, Number(l.weight) || 0), 0);
+      const exLogs = allLogs.filter((l: any) => l.workout_id === selectedWorkout.id && l.exercise_index === idx && l.session_date < activeSessionDate);
+      const maxW = exLogs.filter((log: any) => log.completed === true)
+        .reduce((max: number, log: any) => {
+          const weight = Number(log.weight);
+          return Number.isFinite(weight) ? Math.max(max, weight) : max;
+        }, 0);
       previousBestWeights[`ex-${idx}`] = maxW;
+      if (exLogs.some((log: any) => log.completed !== true && (Number(log.weight) > 0 || Number(log.reps_done) > 0))) {
+        unknownPreviousExercises.add(idx);
+      }
     });
 
-    const finishedSession = await session.finishSession(logs, selectedWorkout.exercises, previousBestWeights);
+    const completion = await runStudentPortalWorkoutCompletion<SessionSummary>({
+      saveCurrentLogs: () => saveCurrentLogs({ silent: true, notifyConflict: false }),
+      finishSession: () => session.finishSession(logsRef.current, selectedWorkout.exercises, previousBestWeights, unknownPreviousExercises),
+      onCompleted: (finishedSession) => {
+        setWorkoutSessions((current) => upsertCompletedWorkoutSession(current, finishedSession, activeSessionDate));
+      },
+    });
+    if (completion.status === "save_failed") {
+      emitBenitoProductEvent({ source: "student_workout", action: "complete_failed" });
+      const failureDescription = completion.reason === "conflict"
+        ? "As séries foram atualizadas em outro dispositivo. Recarregue o treino antes de finalizar."
+        : completion.reason === "validation_error"
+          ? "Encontramos dados antigos nesta ficha. Recarregue o treino e tente novamente."
+          : "A sessão continua aberta. Confira a conexão e tente novamente.";
+      toast({
+        title: "Não foi possível salvar as séries",
+        description: failureDescription,
+        variant: "destructive",
+      });
+      return;
+    }
+    if (completion.status === "finish_failed") {
+      emitBenitoProductEvent({ source: "student_workout", action: "complete_failed" });
+      toast({
+        title: "Não foi possível finalizar o treino",
+        description: "Mantivemos esta sessão neste aparelho. Confira a conexão e tente novamente.",
+        variant: "destructive",
+      });
+      return;
+    }
+    const finishedSession = completion.session;
     emitBenitoProductEvent({ source: "student_workout", action: "completed" });
     toast({ title: "Treino concluído! 🎉", description: "Mandou bem — orgulho do seu progresso. Bora pro próximo!" });
 
@@ -919,12 +1339,19 @@ export default function StudentPortal() {
     setFeedbackWorkoutTitle(selectedWorkout.title);
     setFeedbackText("");
     setFeedbackRating(null);
-    setFeedbackSessionId(finishedSession?.id ?? null);
+    setFeedbackInstrumentAnswers({});
+    setFeedbackSessionId(finishedSession.id);
     setFeedbackOpen(true);
+    } finally {
+      finishingWorkoutRef.current = false;
+      setFinishingWorkout(false);
+    }
   };
 
   const sendWorkoutFeedback = async () => {
     if (!studentId) return;
+    if(!feedbackDefinitionLoaded||feedbackDefinitionError)return;
+    if(feedbackDefinition){const invalid=validateFormAnswers(feedbackDefinition.definition,feedbackInstrumentAnswers);if(invalid.length){toast({title:'Revise o feedback',description:invalid.join(', '),variant:'destructive'});return;}}
     setSendingFeedback(true);
     try {
       const { data, error } = await supabase.functions.invoke("student-workout-feedback", {
@@ -934,6 +1361,7 @@ export default function StudentPortal() {
           perception: feedbackRating,
           workout_title: feedbackWorkoutTitle,
           workout_session_id: feedbackSessionId,
+          ...(feedbackDefinition?{form_definition_id:feedbackDefinition.id,versioned_answers:feedbackInstrumentAnswers}:{}),
         },
       });
       if (error || !data?.ok || !data?.persisted) {
@@ -975,12 +1403,19 @@ export default function StudentPortal() {
 
 
   const handleAbandonSession = async () => {
-    await session.abandonSession();
+    if (sessionNeedsReview) return;
+    const operationScope = userScope;
+    const result = await session.abandonSession();
+    if (currentUserScope.current !== operationScope) return;
+    if (result?.ok !== true) {
+      toast({ title: "Não foi possível abandonar o treino", description: "O encerramento não foi confirmado. Sua sessão foi preservada; tente novamente.", variant: "destructive" });
+      return;
+    }
     toast({ title: "Treino abandonado" });
   };
 
   const getExerciseHistory = (workoutId: string, idx: number) => {
-    const exLogs = allLogs.filter((l: any) => l.workout_id === workoutId && l.exercise_index === idx && l.session_date !== todayStr);
+    const exLogs = allLogs.filter((l: any) => l.workout_id === workoutId && l.exercise_index === idx && l.session_date < activeSessionDate);
     const byDate: Record<string, { weight: number; reps_done: number; set_number: number }[]> = {};
     exLogs.forEach((l: any) => {
       if (!byDate[l.session_date]) byDate[l.session_date] = [];
@@ -1017,47 +1452,66 @@ export default function StudentPortal() {
   }, [selectedWorkout, expandedExercise, selectedCycle, logs]);
 
   // Computed values for Home — based on actual sessions, not day_of_week
+  const displayLogs = useMemo(() => mergeTrainingLogsForDisplay(allLogs, Object.values(dailyLogs), todayStr), [allLogs, dailyLogs, todayStr]);
   const trainedDays = useMemo(() => collectTrainedDaysForWeek({
-    now: new Date(),
-    persistedLogs: allLogs,
-    localLogs: Object.values(logs),
-    localSessionDate: todayStr,
-  }), [allLogs, logs, todayStr]);
+    now: new Date(`${todayStr}T12:00:00`),
+    persistedLogs: displayLogs,
+    completedSessions: workoutSessions,
+  }), [displayLogs, todayStr, workoutSessions]);
 
   const weeklySessionCount = useMemo(() => trainedDays.size, [trainedDays]);
 
-  const workoutCount = useMemo(() => selectedCycle?.workouts.length || 0, [selectedCycle]);
 
-  const totalSessions = useMemo(() => {
-    const dates = new Set(allLogs.map((l: any) => l.session_date));
-    return dates.size;
-  }, [allLogs]);
-
-  const streak = useMemo(() => {
-    const dates = Array.from(new Set(allLogs.map((l: any) => l.session_date).filter(Boolean)));
-    return calculateStreak(dates, weeklyGoal);
-  }, [allLogs, weeklyGoal]);
+  const trainedDates = useMemo(() => collectTrainedDates(displayLogs, workoutSessions), [displayLogs, workoutSessions]);
+  const totalSessions = trainedDates.size;
+  const streak = useMemo(() => calculateStreak([...trainedDates], weeklyGoal), [trainedDates, weeklyGoal]);
 
 
   const handleNavigate = (view: ActiveView, workoutId?: string | null) => {
-    if (view === "treino" && workoutId) {
+    if (studentIsInactive && ["treino", "nutricao", "corrida", "natacao", "ciclismo"].includes(view)) {
+      toast({
+        title: "Acesso aos treinos pausado",
+        description: "Seu perfil continua disponível. Fale com sua equipe para reativar as prescrições.",
+        variant: "destructive",
+      });
+      setActiveView("home");
+      return;
+    }
+    if (view === "treino" && workoutId && !session.isActive) {
       setSelectedWorkoutId(workoutId);
       setExpandedExercise(null);
     }
     setActiveView(view);
   };
 
-  const handleCalendarSelectWorkout = (workoutId: string) => {
-    setSelectedWorkoutId(workoutId);
-    setActiveView("treino");
+  const calendarDetail = calendarSelection?.kind === "resolved" ? calendarSelection : historicalWorkout.data;
+  const handleCalendarSelectWorkout = (workoutId: string, historyDate?: string) => {
+    if (studentIsInactive) return;
+    if (historyDate) {
+      setCalendarWorkout({ workoutId, date: historyDate });
+      return;
+    }
+    if (!workoutUnavailable && !activeSessionWriteBlocked
+      && (!session.isActive || activeSessionWorkoutId === workoutId)
+      && selectedWorkoutCycle?.workouts.some(workout => workout.id === workoutId)) {
+      handleNavigate("treino", workoutId);
+    }
   };
 
-  if (loading) {
+  if (loading || loadedUserScope !== userScope) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-background">
         <Loader2 className="h-8 w-8 animate-spin text-primary" />
       </div>
     );
+  }
+
+  if (loadError) {
+    return <div role="alert" className="min-h-screen flex flex-col items-center justify-center gap-4 bg-background p-6">
+      <p>Não foi possível carregar seus dados. As informações estão indisponíveis.</p>
+      <Button variant="outline" onClick={() => void loadStudentData()}>Tentar novamente</Button>
+      <Button variant="ghost" onClick={signOut}>Sair</Button>
+    </div>;
   }
 
   if (!studentId) {
@@ -1072,69 +1526,137 @@ export default function StudentPortal() {
   }
 
   const isSessionForCurrentWorkout = session.isActive && session.activeSession?.workoutId === selectedWorkout?.id;
+  const canFinalizeHiddenSession = workoutUnavailable && expiredContinuation
+    && !studentIsInactive && !preferredCyclePrescriptionCleared && isSessionForCurrentWorkout
+    && activeWorkoutResolution.kind === "resolved"
+    && activeWorkoutResolution.cycle.student_id === studentId
+    && activeWorkoutResolution.cycle.company_id === companyId
+    && !activeWorkoutResolution.cycle.prescription_cleared_at
+    && !activeWorkoutResolution.cycle.superseded_by_cycle_id
+    && activeWorkoutResolution.cycle.start_date <= todayStr;
+  const prescriptionHistory = !studentIsInactive && user?.id && studentId && companyId ? <PublishedPrescriptionHistory key={`${user.id}:${studentId}:${companyId}`} userId={user.id} studentId={studentId} companyId={companyId} today={todayStr} /> : null;
+  const currentPrescriptionUnderReview = hasDigitalContinuity && !expiredContinuation && coverage?.currentSlot?.state === "review";
+  const pendingPrescriptionNotice = (
+    <Card className="border-border bg-card">
+      <CardContent className="space-y-3 p-5" role="status">
+        <h2 className="font-semibold text-foreground">{currentPrescriptionUnderReview ? "Agenda em revisão" : coverage?.hasCurrentOfflinePrescription ? "Prescrição externa" : "Aguardando prescrição"}</h2>
+        <p className="text-sm text-muted-foreground">{currentPrescriptionUnderReview ? "Há ciclos sobrepostos na agenda. Seu treino publicado segue disponível." : coverage?.hasCurrentOfflinePrescription ? "Sua equipe registrou uma prescrição externa ao aplicativo para este período. Consulte as orientações com sua equipe." : "Ainda não há treino publicado para o período atual. A existência de um ciclo na agenda não significa que o treino esteja pronto. Fale com sua equipe para acompanhar a prescrição."}</p>
+        {expiredContinuation && prescriptionPolicy.loading && <p className="text-sm text-muted-foreground">Verificando a disponibilidade do seu último treino…</p>}
+        {expiredContinuation && prescriptionPolicy.error && <div className="space-y-2" role="alert"><p className="text-sm">Não foi possível verificar a disponibilidade do seu último treino.</p><Button variant="outline" onClick={() => void prescriptionPolicy.retry()}>Verificar disponibilidade novamente</Button></div>}
+        {hasDigitalContinuity && !currentPrescriptionUnderReview && <p className="text-sm font-medium">Seu último treino continua disponível até a próxima prescrição.</p>}
+        {lastPublishedCycle && <p className="text-sm text-muted-foreground">Último treino publicado: ciclo {lastPublishedCycle.cycle_number}, válido até {format(parseISO(lastPublishedCycle.end_date), "dd/MM/yyyy")}.</p>}
+        {prescriptionHistory}
+        <Button variant="outline" onClick={() => setActiveView("calendario")}>Ver calendário e sessões</Button>
+        {canFinalizeHiddenSession && !activeSessionWriteBlocked && <Button variant="outline" disabled={finishingWorkout} onClick={handleFinishSession}>Finalizar sessão em andamento</Button>}
+        {session.isActive && !sessionNeedsReview && <Button variant="outline" onClick={handleAbandonSession}>Encerrar sessão ativa</Button>}
+      </CardContent>
+    </Card>
+  );
 
-  // Modalidades de cardio disponíveis (running_plans.sport). Corrida engloba triathlon.
-  const hasCorrida = runningSports.has("corrida") || runningSports.has("triathlon");
-  const hasNatacao = runningSports.has("natacao") || runningSports.has("natação");
-  const hasCiclismo = runningSports.has("ciclismo");
+
+  const hasCorrida = !preferredCyclePrescriptionCleared && cardioAvailability.data?.has("corrida");
+  const hasNatacao = !preferredCyclePrescriptionCleared && cardioAvailability.data?.has("natacao");
+  const hasCiclismo = !preferredCyclePrescriptionCleared && cardioAvailability.data?.has("ciclismo");
 
   const viewTitles: Record<ActiveView, string> = {
-    home: "MEU TREINO",
-    treino: "TREINO",
-    stats: "ESTATÍSTICAS",
-    calendario: "CALENDÁRIO",
-    atividades: "ATIVIDADES",
-    avisos: "AVISOS",
-    medidas: "MEDIDAS",
-    nutricao: "DICAS NUTRICIONAIS",
-    corrida: "CORRIDA",
-    natacao: "NATAÇÃO",
-    ciclismo: "CICLISMO",
-    integracoes: "INTEGRAÇÕES",
+    home: "Meu treino",
+    treino: "Treino",
+    stats: "Estatísticas",
+    calendario: "Calendário",
+    atividades: "Atividades",
+    avisos: "Avisos",
+    medidas: "Medidas",
+    nutricao: "Nutri",
+    corrida: "Corrida",
+    natacao: "Natação",
+    ciclismo: "Ciclismo",
+    integracoes: "Integrações",
   };
 
 
-  return (
-    <div className="min-h-screen bg-background">
-      <EditorialPageHeader
-        compactMobile
-        className="bg-card sm:px-6"
-        innerClassName="mx-auto max-w-2xl"
-        overline="Portal do aluno"
-        title={viewTitles[activeView]}
-        titleClassName="text-xl text-primary sm:text-2xl"
-        leading={
-          activeView !== "home" ? (
-            <Button
-              variant="ghost"
-              size="icon"
-              className="h-11 w-11"
-              onClick={() => setActiveView("home")}
-              aria-label="Voltar ao início"
-              title="Voltar ao início"
-            >
-              <ArrowLeft className="h-5 w-5" />
-            </Button>
-          ) : (
-            <span className="flex h-11 w-11 items-center justify-center rounded-md bg-primary/10" aria-hidden="true">
-              <Dumbbell className="h-5 w-5 text-primary" />
-            </span>
-          )
-        }
-        context={activeView === "home" ? <span className="text-foreground">{studentName}</span> : null}
-        actions={
-          <>
-            {studentId && companyId && <AnnouncementsBell studentId={studentId} companyId={companyId} />}
-            <Button variant="ghost" size="icon" className="h-11 w-11" onClick={signOut} aria-label="Sair" title="Sair">
-              <LogOut className="h-4 w-4" />
-            </Button>
-          </>
-        }
-      />
+  const companyTheme = themeSettings?.company_id === companyId ? themeSettings : null;
+  const isBn = companyId === "dad65c62-e700-4ae9-930a-43b18357c171"
+    || /^bn performance training$/i.test(companyTheme?.platform_title?.trim() ?? "");
+  const brandLogo = isBn ? bnMark : companyTheme?.logo_url;
+  const emptyModality = (title: string) => (
+    <Card className="border-border bg-card">
+      <CardContent className="space-y-1 p-5" role="status">
+        <h2 className="font-semibold">{title}</h2>
+        <p className="text-sm text-muted-foreground">Quando sua equipe publicar uma prescrição, ela aparecerá aqui.</p>
+      </CardContent>
+    </Card>
+  );
 
-      <div className="max-w-2xl mx-auto px-4 sm:px-6 py-6">
+  const sectionError = (message: string, retry: () => unknown) => (
+    <Card className="border-border bg-card">
+      <CardContent className="flex flex-wrap items-center gap-3 p-4" role="alert">
+        <p className="text-sm">{message}</p>
+        <Button variant="outline" size="sm" onClick={() => void retry()}>Tentar novamente</Button>
+      </CardContent>
+    </Card>
+  );
+  const sessionReview = sessionNeedsReview ? (
+    <Card className="border-amber-300 bg-card">
+      <CardContent className="space-y-2 p-5" role="status">
+        <h2 className="font-semibold">Sessão antiga em revisão</h2>
+        <p className="text-sm">{sessionAlreadyCompleted
+          ? "Já existe uma conclusão para a mesma ficha e data."
+          : "A data original desta sessão não pôde ser confirmada."} Fale com sua equipe para revisar a sessão aberta e preservar as séries registradas.</p>
+      </CardContent>
+    </Card>
+  ) : waitingForSessionLogs ? (
+    resumedLogQuery.isError
+      ? sectionError("Não foi possível carregar as séries do treino em andamento.", resumedLogQuery.refetch)
+      : <p role="status" className="p-4 text-sm text-muted-foreground">Recuperando as séries do treino em andamento…</p>
+  ) : null;
+  const modalityContent = (query: typeof nutritionAvailability | typeof cardioAvailability, content: React.ReactNode) => {
+    if (query.isError) return sectionError("Não foi possível carregar esta área.", query.refetch);
+    if (query.isPending) return <p role="status" className="p-4 text-sm text-muted-foreground">Carregando esta área…</p>;
+    return content;
+  };
+  const cardioContent = (content: React.ReactNode) =>
+    preferredCyclePrescriptionCleared ? content : modalityContent(cardioAvailability, content);
+
+  return (
+    <AthleticClubProvider companyId={companyId}>
+    <div className="student-linen min-h-dvh pt-2">
+      <header className="student-linen-header student-linen-glass">
+        {activeView !== "home" ? (
+          <Button variant="ghost" size="icon" className="h-11 w-11 shrink-0 rounded-xl" onClick={() => handleNavigate("home")} aria-label="Voltar ao início" title="Voltar ao início">
+            <ArrowLeft className="h-5 w-5" />
+          </Button>
+        ) : brandLogo ? (
+          <img src={brandLogo} alt={isBn ? "BN Performance Training" : companyTheme?.platform_title ?? "SETT"} className="h-11 w-11 shrink-0 object-contain" draggable={false} />
+        ) : (
+          <Dumbbell className="m-2.5 h-6 w-6 shrink-0 text-primary" aria-hidden="true" />
+        )}
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-[9px] font-semibold uppercase tracking-wider text-muted-foreground sm:text-xs">Portal do aluno</p>
+          <h1 className="truncate text-[clamp(16px,4.5vw,22px)] font-bold leading-tight tracking-tight">{viewTitles[activeView]}</h1>
+        </div>
+        <div className="flex shrink-0 items-center">
+          {companyId && <AnnouncementsBell studentId={studentId} companyId={companyId} />}
+          <PersonalThemeIconToggle />
+          <Button variant="ghost" size="icon" className="h-11 w-11 rounded-xl" onClick={signOut} aria-label="Sair" title="Sair">
+            <LogOut className="h-5 w-5" />
+          </Button>
+        </div>
+      </header>
+
+      <main className="student-linen-main">
+        {studentIsInactive && (
+          <div className="mb-4 rounded-md border border-amber-300 bg-amber-50 p-4 text-amber-950 dark:border-amber-800 dark:bg-amber-950/35 dark:text-amber-100" role="status">
+            <div className="flex items-start gap-3">
+              <LockKeyhole className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
+              <div>
+                <p className="font-semibold">Acesso aos treinos pausado</p>
+                <p className="mt-1 text-sm opacity-85">Seu perfil continua disponível. Fale com sua equipe para reativar as prescrições.</p>
+              </div>
+            </div>
+          </div>
+        )}
         {/* Cycle renewal banner (above any view) */}
-        {studentId && companyId && enrollmentInfo && (
+        {!studentIsInactive && studentId && companyId && enrollmentInfo && (
           <div className="mb-4">
             <CycleFeedbackBanner
               studentId={studentId}
@@ -1152,13 +1674,11 @@ export default function StudentPortal() {
             <span className="ml-2 text-sm text-muted-foreground">Carregando esta área…</span>
           </div>
         )}>
-        <AnimatePresence mode="wait" initial={false}>
           <motion.div
             key={activeView}
-            initial={{ opacity: 0, y: 8 }}
+            initial={reducedMotion ? false : { opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -6 }}
-            transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+            transition={reducedMotion ? { duration: 0 } : studentSpring}
           >
         {/* HOME VIEW */}
         {activeView === "home" && (
@@ -1172,41 +1692,42 @@ export default function StudentPortal() {
             </Card>
           ) : (
           <>
-          {user?.id && <PushBanner userId={user.id} companyId={companyId} />}
-          {studentId && <CheckinCard studentId={studentId} companyId={companyId} />}
-          <PlatformAdSlot audience="student" placement="dashboard_banner" companyId={companyId} />
+          {awaitingDigitalPrescription && pendingPrescriptionNotice}
+          {session.isActive && (workoutUnavailable || !selectedCycle) && !studentIsInactive && (
+            <Button onClick={() => handleNavigate("treino")}>Ver sessão em andamento</Button>
+          )}
           <StudentHome
+            nameBadge={<AthleticClubStar studentId={studentId} />}
             studentName={studentName}
             enrollmentInfo={enrollmentInfo}
             overallProgress={getOverallProgress()}
-            selectedCycle={selectedCycle}
-            cycleProgress={selectedCycle ? getCycleProgress(selectedCycle) : 0}
-            workoutCount={workoutCount}
+            selectedCycle={studentIsInactive || workoutUnavailable ? null : selectedWorkoutCycle}
+            cycleProgress={selectedWorkoutCycle ? getCycleProgress(selectedWorkoutCycle) : 0}
             weeklySessionCount={weeklySessionCount}
             trainedDays={trainedDays}
             currentDayOfWeek={new Date().getDay()}
             totalSessions={totalSessions}
             weeklyGoal={weeklyGoal}
             streak={streak}
-            activeWorkoutId={session.activeSession?.workoutId ?? null}
+            activeWorkoutId={workoutUnavailable ? null : session.activeSession?.workoutId ?? null}
             goalEditor={studentId ? <WeeklyGoalEditor studentId={studentId} currentGoal={weeklyGoal} onSaved={setWeeklyGoal} /> : null}
             leaderboard={studentId ? <MonthlyLeaderboard companyId={companyId} /> : null}
-            hasNutrition={hasNutrition}
-            hasCorrida={hasCorrida}
-            hasNatacao={hasNatacao}
-            hasCiclismo={hasCiclismo}
             onNavigate={handleNavigate}
           />
+          {!awaitingDigitalPrescription && prescriptionHistory}
+          {user?.id && <PushBanner userId={user.id} companyId={companyId} />}
+          <CheckinCard studentId={studentId} companyId={companyId} />
+          <PlatformAdSlot audience="student" placement="dashboard_banner" companyId={companyId} />
           </>
           )}
           </div>
         )}
 
-        {/* PRESCRIÇÕES — abas condicionais (só aparecem quando o treinador publicou a modalidade) */}
-        {activeView === "nutricao" && studentId && <NutritionPlanView studentId={studentId} />}
-        {activeView === "corrida" && studentId && <CardioPlanView studentId={studentId} sport="corrida" />}
-        {activeView === "natacao" && studentId && <CardioPlanView studentId={studentId} sport="natacao" />}
-        {activeView === "ciclismo" && studentId && <CardioPlanView studentId={studentId} sport="ciclismo" />}
+        {/* A barra é fixa. A disponibilidade continua seguindo a prescrição do aluno. */}
+        {!studentIsInactive && activeView === "nutricao" && modalityContent(nutritionAvailability, nutritionAvailability.data ? <NutritionPlanView studentId={studentId} /> : emptyModality("Nenhuma dica nutricional publicada"))}
+        {!studentIsInactive && activeView === "corrida" && cardioContent(hasCorrida ? <CardioPlanView studentId={studentId} sport="corrida" /> : emptyModality("Nenhum plano de corrida publicado"))}
+        {!studentIsInactive && activeView === "natacao" && cardioContent(hasNatacao ? <CardioPlanView studentId={studentId} sport="natacao" /> : emptyModality("Nenhum plano de natação publicado"))}
+        {!studentIsInactive && activeView === "ciclismo" && cardioContent(hasCiclismo ? <CardioPlanView studentId={studentId} sport="ciclismo" /> : emptyModality("Nenhum plano de ciclismo publicado"))}
         {activeView === "integracoes" && <WearableIntegrations />}
 
 
@@ -1214,46 +1735,24 @@ export default function StudentPortal() {
         {activeView === "treino" && (
           <div className="space-y-6">
             {/* (seletor de ciclos removido — o ciclo atual já é mostrado abaixo) */}
-            {!selectedCycle && (
-              <div className="rounded-xl border border-border bg-card p-6 text-center space-y-2">
-                <div className="text-3xl">💪</div>
-                <p className="font-sans font-medium text-foreground">Seu treino está sendo preparado</p>
-                <p className="text-sm text-muted-foreground font-sans">
-                  Seu treinador está montando seu plano com cuidado. Assim que ficar pronto, ele aparece aqui — e você recebe um aviso no WhatsApp. Qualquer dúvida, é só chamar!
-                </p>
-              </div>
-            )}
-            {selectedCycle && (
+            {(!selectedCycle || awaitingDigitalPrescription) && pendingPrescriptionNotice}
+            {sessionReview}
+            {selectedWorkoutCycle && !workoutUnavailable && !activeSessionWriteBlocked && (
               <div className="space-y-4">
+                {exerciseMedia.isError && sectionError("Não foi possível carregar os vídeos da biblioteca.", exerciseMedia.refetch)}
                 <Card className="bg-card border-border">
                   <CardContent className="p-4 space-y-2">
                     <div className="flex items-center justify-between">
-                      <h3 className="text-primary font-mono-data text-sm font-semibold uppercase tracking-[0.12em]">CICLO {selectedCycle.cycle_number}</h3>
-                      {selectedCycle.start_date && selectedCycle.end_date && (
+                      <h2 className="text-xl font-bold tracking-tight text-foreground">Ciclo {selectedWorkoutCycle.cycle_number}</h2>
+                      {selectedWorkoutCycle.start_date && selectedWorkoutCycle.end_date && (
                         <span className="text-xs text-muted-foreground font-sans">
-                          {format(parseISO(selectedCycle.start_date), "dd/MM", { locale: ptBR })} — {format(parseISO(selectedCycle.end_date), "dd/MM", { locale: ptBR })}
+                          {format(parseISO(selectedWorkoutCycle.start_date), "dd/MM", { locale: ptBR })} — {format(parseISO(selectedWorkoutCycle.end_date), "dd/MM", { locale: ptBR })}
                         </span>
                       )}
                     </div>
                     <Progress value={getCycleProgress(selectedCycle)} className="h-1.5" />
                   </CardContent>
                 </Card>
-
-                <PeriodizationBanner
-                  objective={selectedCycle.objective}
-                  durationWeeks={selectedCycle.duration_weeks}
-                  startDate={selectedCycle.start_date}
-                  endDate={selectedCycle.end_date}
-                  prescribedWeek={selectedWorkout?.weekly_context}
-                />
-
-                <WhySafetyCard
-                  objective={selectedCycle.objective}
-                  startDate={selectedCycle.start_date}
-                  studentId={studentId}
-                  companyId={companyId}
-                  studentName={studentName}
-                />
 
                 {hasUnresolvedActiveSession && (
                   <Card className="border-amber-300 bg-amber-50">
@@ -1272,36 +1771,30 @@ export default function StudentPortal() {
                   </Card>
                 )}
 
-                {!hasUnresolvedActiveSession && (selectedCycle.workouts.length > 0 ? (
+                {!hasUnresolvedActiveSession && (selectedWorkoutCycle.workouts.length > 0 ? (
                   <div className="space-y-3">
-                    {selectedWorkout && (
-                      <WorkoutHeader
-                        cycleNumber={selectedCycle.cycle_number}
-                        cycleStartDate={selectedCycle.start_date}
-                        cycleEndDate={selectedCycle.end_date}
-                        workoutTitle={selectedWorkout.title}
-                        workoutDescription={selectedWorkout.description}
+                    {selectedWorkout && hasWeeklyPrescriptions && (
+                      <StudentWeekSelector
+                        currentWeek={currentCycleWeek}
+                        durationWeeks={selectedWorkoutCycle.duration_weeks}
+                        selectedStartWeek={effectiveWeekStart}
+                        hasWeeklyPrescriptions={hasWeeklyPrescriptions}
+                        onChange={(week) => { setSelectedWeekStart(week); setExpandedExercise(null); }}
+                        onBlocked={(message) => toast({ title: "Semana ainda não liberada", description: message, variant: "destructive" })}
+                        compact
                       />
                     )}
-                    {trainedDays.size > 0 && (
-                      <WeeklyBar
-                        trainedDays={trainedDays}
-                        currentDayOfWeek={new Date().getDay()}
-                        weeklySessionCount={weeklySessionCount}
-                        weeklyGoal={weeklyGoal}
-                        streak={streak}
-                      />
-                    )}
-
-
-                    {selectedCycle.workouts.length > 1 && (
+                    {selectedWorkoutCycle.workouts.length > 1 && (
                       <div className="flex gap-2 overflow-x-auto pb-1">
-                        {selectedCycle.workouts.map((w, i) => (
+                        {selectedWorkoutCycle.workouts.map((w, i) => (
                           <button
                             key={w.id}
+                            type="button"
+                            aria-pressed={selectedWorkout?.id === w.id}
+                            disabled={session.isActive && selectedWorkout?.id !== w.id}
                             onClick={() => { setSelectedWorkoutId(w.id); setExpandedExercise(null); }}
-                            className={`flex-shrink-0 px-4 py-2 rounded-md text-sm font-sans font-medium transition-all ${
-                              selectedWorkoutId === w.id
+                            className={`student-linen-control min-h-11 flex-1 whitespace-nowrap rounded-2xl px-4 py-2 text-sm font-medium transition-colors ${
+                              selectedWorkout?.id === w.id
                                 ? "bg-primary text-primary-foreground"
                                 : "bg-secondary text-muted-foreground hover:bg-secondary/80"
                             }`}
@@ -1322,16 +1815,9 @@ export default function StudentPortal() {
                           onFinish={handleFinishSession}
                           onAbandon={handleAbandonSession}
                           workoutTitle={selectedWorkout.title}
+                          isFinishing={finishingWorkout}
                           startBlockedReason={startBlockedReason}
                           onResolveBlockedStart={() => setActiveView("treino")}
-                        />
-
-                        <WarmupGuide
-                          muscleGroups={selectedWorkout.exercises.map((e) => e.muscle_group)}
-                          libraryExercises={warmupVideoExercises}
-                          open={warmupOpen}
-                          onOpenChange={setWarmupOpen}
-                          onVideoPlay={openVideoForExercise}
                         />
 
                         {/* A4 — resumo inline do treino em andamento (volume / séries / tempo) */}
@@ -1357,14 +1843,10 @@ export default function StudentPortal() {
                           );
                         })()}
 
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                           <h3 className="min-w-0 break-words text-lg font-semibold leading-snug text-foreground font-sans">{selectedWorkout.title}</h3>
-                          <div className="flex items-center gap-2 shrink-0">
-                            <Button size="sm" variant="outline" onClick={() => setWarmupOpen(true)}>
-                              <Flame className="h-3.5 w-3.5 mr-1" />
-                              Aquecer
-                            </Button>
-                            <Button size="sm" onClick={() => saveCurrentLogs()} disabled={savingLogs}>
+                          <div className="flex min-w-0 flex-wrap items-center gap-2 sm:shrink-0">
+                            <Button size="sm" onClick={() => saveCurrentLogs()} disabled={savingLogs || finishingWorkout}>
                               <Save className="h-3.5 w-3.5 mr-1" />
                               {savingLogs ? "Salvando..." : "Salvar"}
                             </Button>
@@ -1375,13 +1857,13 @@ export default function StudentPortal() {
                           const workoutId = selectedWorkout.id;
                           const sessionDates = [...new Set(allLogs.filter(l => l.workout_id === workoutId).map(l => l.session_date))].sort();
                           const sessionCount = sessionDates.length;
-                          const isNewSession = !sessionDates.includes(todayStr);
+                          const isNewSession = !sessionDates.includes(activeSessionDate);
                           const totalSessions = isNewSession ? sessionCount + 1 : sessionCount;
                           return (
                             <div className="flex items-center gap-3 flex-wrap">
                               <Badge variant="outline" className="gap-1.5 text-xs font-sans border-primary/30 text-primary">
                                 <CalendarDays className="h-3 w-3" />
-                                {format(new Date(), "dd/MM/yyyy")}
+                                {format(parseISO(activeSessionDate), "dd/MM/yyyy")}
                               </Badge>
                               {sessionCount > 0 && (
                                 <Badge variant="secondary" className="gap-1.5 text-xs font-sans">
@@ -1399,17 +1881,25 @@ export default function StudentPortal() {
                             const firstGroupedKey = workoutGroups.find((group) => group.grouping)?.key;
                             let methodBlockNumber = 0;
                             return workoutGroups.map((grp) => {
-                            const cards = grp.items.map(({ ex, idx }) => (
-                            <ExerciseCard
+                            const cards = grp.items.map(({ ex, idx }) => {
+                              const media = exerciseMedia.data?.get(ex.exercise_id);
+                              const exercise = media ? {
+                                ...ex,
+                                video_url: ex.video_url?.trim() || media.video_url,
+                                video_path: ex.video_path?.trim() || media.video_path,
+                                youtube_video_id: ex.youtube_video_id || media.youtube_video_id,
+                                thumbnail_url: ex.thumbnail_url || media.thumbnail_url,
+                              } : ex;
+                              return <ExerciseCard
                               key={idx}
-                              exercise={ex}
+                              exercise={exercise}
                               index={idx}
                               workoutId={selectedWorkout.id}
                               isExpanded={expandedExercise === idx}
                               onToggle={() => setExpandedExercise(expandedExercise === idx ? null : idx)}
-                              onVideoPlay={() => openVideoForExercise(ex)}
+                              onVideoPlay={() => openVideoForExercise(exercise)}
                               logs={logs}
-                              previousLogs={previousLogs}
+                              previousLogs={comparisonLogs}
                               onUpdateLog={updateLog}
                               exerciseHistory={getExerciseHistory(selectedWorkout.id, idx)}
                               isSessionActive={isSessionForCurrentWorkout}
@@ -1419,8 +1909,8 @@ export default function StudentPortal() {
                               totalSets={getTotalSets(idx)}
                               onAddSet={handleAddSet}
                               onRemoveSet={handleRemoveSet}
-                            />
-                            ));
+                            />;
+                            });
                             if (grp.grouping) {
                               const meta = WORKOUT_METHODS[grp.method as MethodId];
                               const rounds = parseInt(String(grp.items[0]?.ex.sets ?? "")) || null;
@@ -1452,7 +1942,7 @@ export default function StudentPortal() {
                           })()}
                         </div>
 
-                        <Button className="w-full" onClick={() => saveCurrentLogs()} disabled={savingLogs}>
+                        <Button className="w-full" onClick={() => saveCurrentLogs()} disabled={savingLogs || finishingWorkout}>
                           <Save className="h-4 w-4 mr-2" />
                           {savingLogs ? "Salvando..." : "Salvar Todas as Cargas"}
                         </Button>
@@ -1467,6 +1957,24 @@ export default function StudentPortal() {
                     </CardContent>
                   </Card>
                 ))}
+
+                <PeriodizationBanner
+                  objective={selectedWorkoutCycle.objective}
+                  durationWeeks={selectedWorkoutCycle.duration_weeks}
+                  startDate={selectedWorkoutCycle.start_date}
+                  endDate={selectedWorkoutCycle.end_date}
+                  prescribedWeek={selectedWorkout?.weekly_context}
+                />
+
+                {trainedDays.size > 0 && (
+                  <WeeklyBar
+                    trainedDays={trainedDays}
+                    currentDayOfWeek={new Date().getDay()}
+                    weeklySessionCount={weeklySessionCount}
+                    weeklyGoal={weeklyGoal}
+                    streak={streak}
+                  />
+                )}
               </div>
             )}
           </div>
@@ -1475,8 +1983,8 @@ export default function StudentPortal() {
         {/* STATS VIEW */}
         {activeView === "stats" && (
           <div className="space-y-4">
-            <VolumeInsights allLogs={allLogs} cycles={cycles} studentId={studentId} />
-            <StatsCharts allLogs={allLogs} cycles={cycles} todayStr={todayStr} />
+            {studentId && companyId && <VolumeInsights allLogs={allLogs} sessions={workoutSessions} studentId={studentId} companyId={companyId} todayStr={todayStr} />}
+            {studentId && companyId && <StatsCharts studentId={studentId} companyId={companyId} allLogs={allLogs} sessions={workoutSessions} cycles={cycles} todayStr={todayStr} />}
             {studentId && totalSessions > 0 && (
               <AchievementsPanel studentId={studentId} />
             )}
@@ -1484,18 +1992,48 @@ export default function StudentPortal() {
         )}
 
         {/* CALENDARIO VIEW */}
-        {activeView === "calendario" && selectedCycle && (
+        {activeView === "calendario" && studentId && (
+          <div className="space-y-6">
+          {goalQuery.isError && sectionError("Não foi possível carregar as metas do calendário.", goalQuery.refetch)}
           <StudentCalendar
+            allowHistoricalLookup={portalReady}
             workouts={cycles.flatMap(c => c.workouts)}
+            availableWorkouts={studentIsInactive || workoutUnavailable || activeSessionWriteBlocked ? []
+              : (selectedWorkoutCycle?.workouts ?? []).filter(workout => !session.isActive || workout.id === activeSessionWorkoutId)}
             trainedDays={trainedDays}
             currentDayOfWeek={new Date().getDay()}
             onSelectWorkout={handleCalendarSelectWorkout}
-            allLogs={allLogs}
-            cycleStartDate={selectedCycle.start_date}
-            cycleEndDate={selectedCycle.end_date}
+            allLogs={displayLogs}
+            cycleStartDate={selectedCycle?.start_date}
+            cycleEndDate={selectedCycle?.end_date}
             workoutSessions={workoutSessions}
-            goals={studentGoals}
+            goals={goalQuery.data ?? []}
           />
+          {calendarWorkout && portalReady && (
+            <Dialog open onOpenChange={open => { if (!open) setCalendarWorkout(null); }}>
+              <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-2xl">
+                <DialogHeader>
+                  <DialogTitle>{calendarDetail?.workout.title || "Ficha do treino"}</DialogTitle>
+                  <DialogDescription>
+                    {calendarDetail && `Ciclo ${calendarDetail.cycle.cycle_number} · `}
+                    {format(parseISO(calendarWorkout.date), "dd/MM/yyyy")} · Somente consulta
+                  </DialogDescription>
+                </DialogHeader>
+                {calendarDetail ? <PublishedWorkoutDetails workout={calendarDetail.workout} />
+                  : historicalWorkout.isError ? sectionError("Não foi possível consultar esta ficha.", historicalWorkout.refetch)
+                  : historicalWorkout.isPending ? <p role="status">Carregando a ficha…</p>
+                  : <p>Esta ficha não está mais disponível para consulta.</p>}
+              </DialogContent>
+            </Dialog>
+          )}
+          {feedbackHistory.isError && sectionError("Não foi possível carregar os feedbacks do histórico.", feedbackHistory.refetch)}
+          <StudentHistory
+            allLogs={displayLogs}
+            workouts={cycles.flatMap(c => c.workouts)}
+            sessions={workoutSessions}
+            feedbacks={[...(feedbackHistory.data ?? []), ...workoutFeedbacks.filter(item => !feedbackHistory.data?.some(row => row.id === item.id))]}
+          />
+          </div>
         )}
 
         {/* ATIVIDADES VIEW */}
@@ -1518,19 +2056,20 @@ export default function StudentPortal() {
           />
         )}
           </motion.div>
-        </AnimatePresence>
         </Suspense>
         <PlatformAdSlot audience="student" placement="footer" companyId={companyId} className="mt-8" />
-      </div>
+      </main>
+      <StudentPortalNavigation activeView={activeView} onNavigate={handleNavigate} reducedMotion={reducedMotion} />
 
       {/* Feedback pós-treino: app como fonte de verdade, WhatsApp apenas como aviso opcional. */}
       <Dialog open={feedbackOpen} onOpenChange={(o) => { if (!o) setFeedbackOpen(false); }}>
-        <DialogContent className="bg-card border-border max-w-sm">
+        <DialogContent className="bg-card border-border max-w-sm max-h-[85dvh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle className="text-primary">Como foi o treino?</DialogTitle>
+            <DialogTitle className="text-primary">{feedbackDefinition?.definition.title??'Como foi o treino?'}</DialogTitle>
           </DialogHeader>
           <div className="space-y-3">
             <p className="text-xs text-muted-foreground">Sua resposta fica registrada no painel da equipe. WhatsApp é só um aviso extra quando estiver conectado.</p>
+            {!feedbackDefinitionLoaded?<p className="text-sm text-muted-foreground">Carregando formulario...</p>:feedbackDefinitionError?<p role="alert" className="text-sm text-destructive">{feedbackDefinitionError}</p>:feedbackDefinition?<VersionedFormFields definition={feedbackDefinition.definition} answers={feedbackInstrumentAnswers} onChange={(key,value)=>{setFeedbackInstrumentAnswers(a=>({...a,[key]:value}));if(key==='perception')setFeedbackRating(typeof value==='string'&&value?value:null);if(key==='reflection')setFeedbackText(String(value??''));}} />:<>
             <p className="text-sm font-medium text-foreground">Qual foi sua percepção geral?</p>
             <div className="flex gap-2">
               {[{ e: "😮‍💨", l: "Difícil" }, { e: "👍", l: "Bom" }, { e: "🔥", l: "Ótimo" }].map((o) => (
@@ -1551,9 +2090,10 @@ export default function StudentPortal() {
               placeholder="O que você quer que seu treinador saiba? (opcional)"
               className="min-h-[90px]"
             />
+            </>}
             <div className="flex gap-2">
               <Button variant="outline" className="flex-1" onClick={() => setFeedbackOpen(false)} disabled={sendingFeedback}>Pular</Button>
-              <Button className="flex-1" onClick={sendWorkoutFeedback} disabled={sendingFeedback || (!feedbackRating && !feedbackText.trim())}>
+              <Button className="flex-1" onClick={sendWorkoutFeedback} disabled={sendingFeedback || !feedbackDefinitionLoaded || !!feedbackDefinitionError || (!feedbackRating && !feedbackText.trim())}>
                 {sendingFeedback ? <Loader2 className="h-4 w-4 animate-spin" /> : "Enviar ao treinador"}
               </Button>
             </div>
@@ -1562,7 +2102,7 @@ export default function StudentPortal() {
       </Dialog>
 
       {/* Video Modal */}
-      <Dialog open={!!videoModal} onOpenChange={() => setVideoModal(null)}>
+      <Dialog open={!!videoModal} onOpenChange={(open) => { if (!open) closeVideo(); }}>
         <DialogContent className="bg-card border-border max-w-lg sm:max-w-2xl p-2 sm:p-4">
           <DialogHeader>
             <DialogTitle className="pr-8 text-left text-base leading-snug text-primary break-words">
@@ -1570,42 +2110,7 @@ export default function StudentPortal() {
             </DialogTitle>
           </DialogHeader>
           {videoModal && (
-            <div className="space-y-3">
-              <div className="aspect-video w-full">
-                {videoModal.type === "loading" ? (
-                  <div className="flex h-full w-full flex-col items-center justify-center gap-2 rounded-md bg-muted/40">
-                    <Loader2 className="h-6 w-6 animate-spin text-primary" />
-                    <p className="text-xs text-muted-foreground">Buscando demonstração no YouTube…</p>
-                  </div>
-                ) : videoModal.type === "unavailable" ? (
-                  <div className="flex h-full w-full flex-col items-center justify-center gap-2 rounded-md border border-dashed border-border bg-muted/30 px-6 text-center">
-                    <Play className="h-6 w-6 text-muted-foreground" aria-hidden="true" />
-                    <p className="text-sm font-medium text-foreground">Vídeo ainda não disponível no catálogo</p>
-                    <p className="text-xs text-muted-foreground">Você pode buscar uma demonstração externa e confirmar a técnica com a equipe.</p>
-                  </div>
-                ) : videoModal.type === "path" ? (
-                  <video src={videoModal.value} controls className="w-full h-full rounded-md" />
-                ) : (
-                  <iframe src={getEmbedUrl(videoModal.value)} title="Demonstração do exercício" className="w-full h-full rounded-md" allowFullScreen />
-                )}
-              </div>
-              {videoModal.type === "url" && (
-                <Button variant="outline" size="sm" className="w-full" asChild>
-                  <a href={videoModal.value} target="_blank" rel="noreferrer">
-                    Abrir vídeo original
-                    <ExternalLink className="ml-2 h-4 w-4" />
-                  </a>
-                </Button>
-              )}
-              {videoModal.type === "unavailable" && (
-                <Button variant="outline" size="sm" className="w-full" asChild>
-                  <a href={videoModal.value} target="_blank" rel="noreferrer">
-                    Buscar demonstração no YouTube
-                    <ExternalLink className="ml-2 h-4 w-4" />
-                  </a>
-                </Button>
-              )}
-            </div>
+            <ExerciseVideoPlayer video={videoModal} />
           )}
         </DialogContent>
       </Dialog>
@@ -1626,5 +2131,6 @@ export default function StudentPortal() {
       )}
 
     </div>
+    </AthleticClubProvider>
   );
 }

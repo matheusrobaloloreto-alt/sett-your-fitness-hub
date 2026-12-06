@@ -23,6 +23,7 @@ export interface StoredWeeklyExercisePrescription {
 }
 
 export interface WeeklyAwareExercise {
+  weekly_ui_version?: string;
   sets: string;
   reps: string;
   rest: string;
@@ -63,6 +64,162 @@ export interface StudentHomeWorkoutLike {
 export interface StudentHomeWorkoutTarget<TWorkout extends StudentHomeWorkoutLike> {
   kind: "active" | "today" | "stale_active";
   workout: TWorkout | null;
+}
+
+export interface StudentWeekBlockOption {
+  startWeek: number;
+  endWeek: number;
+  label: string;
+  available: boolean;
+  current: boolean;
+  hasNewContent: boolean;
+}
+
+export type WeeklyPrescriptionMode = "legacy" | "weekly";
+export const LEGACY_INDIVIDUAL_WEEKLY_UI_VERSION = "individual-weeks-v1" as const;
+export const INDIVIDUAL_WEEKLY_UI_VERSION = "individual-weeks-v2" as const;
+export const DEFAULT_INDIVIDUAL_WEEKLY_TEMPO = "2020" as const;
+export type IndividualWeeklyUiVersion =
+  | typeof LEGACY_INDIVIDUAL_WEEKLY_UI_VERSION
+  | typeof INDIVIDUAL_WEEKLY_UI_VERSION;
+
+const INDIVIDUAL_WEEKLY_UI_VERSIONS = new Set<string>([
+  LEGACY_INDIVIDUAL_WEEKLY_UI_VERSION,
+  INDIVIDUAL_WEEKLY_UI_VERSION,
+]);
+
+export function individualWeeklyUiVersionForLoadedWorkouts(
+  workouts: Array<{ exercises?: Array<{ weekly_prescription?: unknown[]; weekly_ui_version?: string | null }> }>,
+): IndividualWeeklyUiVersion | null {
+  const exercises = workouts.flatMap((workout) => workout.exercises || []);
+  const versioned = exercises.filter((exercise) => (
+    Array.isArray(exercise.weekly_prescription)
+    && exercise.weekly_prescription.length > 0
+  ));
+
+  // A v1 sempre prevalece em cargas mistas para nunca atualizar uma prescrição ativa por acidente.
+  if (versioned.some((exercise) => exercise.weekly_ui_version === LEGACY_INDIVIDUAL_WEEKLY_UI_VERSION)) {
+    return LEGACY_INDIVIDUAL_WEEKLY_UI_VERSION;
+  }
+  if (versioned.some((exercise) => exercise.weekly_ui_version === INDIVIDUAL_WEEKLY_UI_VERSION)) {
+    return INDIVIDUAL_WEEKLY_UI_VERSION;
+  }
+  return exercises.length === 0 ? INDIVIDUAL_WEEKLY_UI_VERSION : null;
+}
+
+export function defaultWeeklyTempoForUiVersion(version: IndividualWeeklyUiVersion | null) {
+  return version === INDIVIDUAL_WEEKLY_UI_VERSION ? DEFAULT_INDIVIDUAL_WEEKLY_TEMPO : "";
+}
+
+export function weeklySetTypesForSets(value: unknown, sets: number) {
+  const count = Math.max(1, Math.round(Number(sets) || 1));
+  const current = sanitizeSetTypes(value) || [];
+  return Array.from({ length: count }, (_, index) => current[index] || "normal");
+}
+
+export function individualWeeklyUiVersionForExercise(
+  exercise: WeeklyAwareExercise,
+  mode: WeeklyPrescriptionMode,
+): IndividualWeeklyUiVersion | null {
+  if (mode !== "weekly") return null;
+  return exercise.weekly_ui_version === INDIVIDUAL_WEEKLY_UI_VERSION
+    || exercise.weekly_ui_version === LEGACY_INDIVIDUAL_WEEKLY_UI_VERSION
+    ? exercise.weekly_ui_version : null;
+}
+
+export function initializeNewWeeklyWorkoutDraft<T extends { exercises: WeeklyAwareExercise[] }>(
+  workouts: T[],
+  startIndex = 0,
+): T[] {
+  return workouts.map((workout, index) => index < startIndex ? workout : {
+    ...workout,
+    exercises: workout.exercises.map((exercise) => serializeWeeklyExercise({
+      ...exercise,
+      weekly_ui_version: individualWeeklyUiVersionForExercise(exercise, "weekly") || INDIVIDUAL_WEEKLY_UI_VERSION,
+    }, "weekly", INDIVIDUAL_WEEKLY_UI_VERSION)),
+  });
+}
+
+// Shared by the editor and save payload so tests exercise the persisted contract.
+export function ensureWeeklyPrescription(
+  exercise: WeeklyAwareExercise,
+  uiVersion: IndividualWeeklyUiVersion,
+): StoredWeeklyExercisePrescription[] {
+  const stored = Array.isArray(exercise.weekly_prescription) ? exercise.weekly_prescription : [];
+  const defaultTempo = defaultWeeklyTempoForUiVersion(uiVersion);
+  const parsedRest = Number.parseInt(String(exercise.rest || "").replace(/\D/g, ""), 10);
+  const baseRest = Number.isFinite(parsedRest) ? parsedRest : 60;
+  return Array.from({ length: 6 }, (_, index) => {
+    const week = index + 1;
+    const current = stored.find((item) => Number(item.week) === week);
+    const sets = Number(current?.sets) || Number.parseInt(exercise.sets, 10) || 3;
+    const inheritedSetTypes = uiVersion === INDIVIDUAL_WEEKLY_UI_VERSION
+      ? (current?.set_types?.length ? current.set_types : exercise.set_types)
+      : (current?.set_types || exercise.set_types);
+    return {
+      week,
+      block: week <= 2 ? "base" : week <= 4 ? "acumulacao" : "intensificacao",
+      sets,
+      reps: String(current?.reps || exercise.reps || "12"),
+      rir: String(current?.rir || ""),
+      rest_seconds: current?.rest_seconds != null && Number.isFinite(Number(current.rest_seconds))
+        ? Number(current.rest_seconds) : baseRest,
+      tempo: String(current?.tempo || defaultTempo),
+      method: current?.method !== undefined ? current.method : exercise.method ?? null,
+      group_id: current?.group_id !== undefined ? current.group_id : exercise.group_id ?? null,
+      method_seconds: current?.method_seconds !== undefined ? current.method_seconds : exercise.method_seconds ?? null,
+      method_reason: current?.method_reason ?? null,
+      set_types: uiVersion === INDIVIDUAL_WEEKLY_UI_VERSION
+        ? weeklySetTypesForSets(inheritedSetTypes, sets)
+        : sanitizeSetTypes(inheritedSetTypes) || [],
+      instruction: String(current?.instruction || exercise.notes || "Siga a orientação do professor."),
+    };
+  });
+}
+
+export function serializeWeeklyExercise<T extends WeeklyAwareExercise>(
+  exercise: T,
+  mode: WeeklyPrescriptionMode,
+  _globalUiVersion: IndividualWeeklyUiVersion,
+): T {
+  // Global layout selection is not permission to migrate sibling prescriptions.
+  const uiVersion = individualWeeklyUiVersionForExercise(exercise, mode);
+  if (!uiVersion) return exercise;
+  const weeklyPrescription = ensureWeeklyPrescription(exercise, uiVersion);
+  const firstWeek = weeklyPrescription[0];
+  return {
+    ...exercise,
+    ...(uiVersion === INDIVIDUAL_WEEKLY_UI_VERSION ? {
+      sets: String(firstWeek.sets),
+      reps: firstWeek.reps,
+      rest: `${firstWeek.rest_seconds}s`,
+      notes: firstWeek.instruction || exercise.notes,
+      set_types: firstWeek.set_types,
+      tempo: firstWeek.tempo,
+    } : {}),
+    weekly_prescription: weeklyPrescription,
+    weekly_ui_version: uiVersion,
+  };
+}
+
+export function hasIndividualWeeklyPrescription(
+  exercises: Array<{ weekly_prescription?: unknown[]; weekly_ui_version?: string | null }> = [],
+) {
+  return exercises.some((exercise) => (
+    INDIVIDUAL_WEEKLY_UI_VERSIONS.has(String(exercise.weekly_ui_version || ""))
+    && Array.isArray(exercise.weekly_prescription)
+    && exercise.weekly_prescription.length > 0
+  ));
+}
+
+export function weeklyPrescriptionModeForLoadedWorkouts(
+  workouts: Array<{ exercises?: Array<{ weekly_prescription?: unknown[]; weekly_ui_version?: string | null }> }>,
+): WeeklyPrescriptionMode {
+  const exercises = workouts.flatMap((workout) => workout.exercises || []);
+  const hasPrescribedContent = exercises.length > 0;
+  const hasVersionedWeeklyContent = hasIndividualWeeklyPrescription(exercises);
+
+  return hasPrescribedContent && !hasVersionedWeeklyContent ? "legacy" : "weekly";
 }
 
 export type ActiveWorkoutInCycles<TCycle, TWorkout> =
@@ -117,9 +274,57 @@ function blockLabel(block: string) {
 
 function biweeklyEyebrow(week: number, durationWeeks?: number | null) {
   const duration = Math.max(1, Math.round(Number(durationWeeks) || 6));
-  const start = Math.floor((Math.max(1, week) - 1) / 2) * 2 + 1;
-  const end = Math.min(duration, start + 1);
-  return `Semanas ${start}-${end}`;
+  return `Semana ${Math.min(duration, Math.max(1, week))}`;
+}
+
+export function weekBlockForWeek(week: number, durationWeeks?: number | null) {
+  const duration = Math.max(1, Math.round(Number(durationWeeks) || 6));
+  const startWeek = Math.floor((Math.max(1, week) - 1) / 2) * 2 + 1;
+  return { startWeek, endWeek: Math.min(duration, startWeek + 1) };
+}
+
+export function studentWeekBlockOptions({
+  currentWeek,
+  durationWeeks = 6,
+  hasWeeklyPrescriptions = true,
+  selectedStartWeek,
+}: {
+  currentWeek: number;
+  durationWeeks?: number | null;
+  hasWeeklyPrescriptions?: boolean;
+  selectedStartWeek?: number;
+}): StudentWeekBlockOption[] {
+  const duration = Math.max(1, Math.round(Number(durationWeeks) || 6));
+  const options: StudentWeekBlockOption[] = [];
+  const safeCurrentWeek = Math.min(duration, Math.max(1, Math.round(Number(currentWeek) || 1)));
+  for (let startWeek = 1; startWeek <= duration; startWeek += 1) {
+    const current = (selectedStartWeek ?? safeCurrentWeek) === startWeek;
+    options.push({
+      startWeek,
+      endWeek: startWeek,
+      label: `Semana ${startWeek}`,
+      available: startWeek <= safeCurrentWeek,
+      current,
+      hasNewContent: hasWeeklyPrescriptions && safeCurrentWeek > 1 && startWeek === safeCurrentWeek,
+    });
+  }
+  return options;
+}
+
+export function copyWeeklyPrescriptionMetrics(
+  items: StoredWeeklyExercisePrescription[],
+  sourceWeek: number,
+  targetWeeks: number[],
+): StoredWeeklyExercisePrescription[] {
+  const source = items.find((item) => Number(item.week) === sourceWeek);
+  if (!source) return items;
+  const targets = new Set(targetWeeks.filter((week) => week !== sourceWeek));
+  return items.map((item) => targets.has(Number(item.week)) ? {
+    ...source,
+    week: item.week,
+    block: item.block,
+    set_types: source.set_types ? [...source.set_types] : source.set_types,
+  } : item);
 }
 
 export const STUDENT_EFFORT_HELP_TEXT = "Quantas repetições você ainda conseguiria fazer mantendo a técnica.";
@@ -166,10 +371,10 @@ function studentRirText(rir?: string | null) {
 }
 
 function prescribedWeekOpening(block: string, hasMethods: boolean) {
-  if (block === "intensificacao") return hasMethods ? "Esta quinzena fica mais intensa" : "Esta quinzena fica mais intensa com séries retas";
-  if (block === "acumulacao") return hasMethods ? "Esta quinzena aumenta o volume" : "Esta quinzena aumenta o volume com séries retas";
-  if (block === "base") return hasMethods ? "Esta quinzena constrói base técnica" : "Esta quinzena constrói base técnica com séries retas";
-  return `Esta quinzena entra em ${blockLabel(block)}`;
+  if (block === "intensificacao") return hasMethods ? "Esta semana fica mais intensa" : "Esta semana fica mais intensa com séries retas";
+  if (block === "acumulacao") return hasMethods ? "Esta semana aumenta o volume" : "Esta semana aumenta o volume com séries retas";
+  if (block === "base") return hasMethods ? "Esta semana constrói base técnica" : "Esta semana constrói base técnica com séries retas";
+  return `Esta semana entra em ${blockLabel(block)}`;
 }
 
 function compactPair(values: string[]) {
@@ -270,7 +475,7 @@ export function buildStudentProgressionHighlight({
     source: "periodization_fallback",
     eyebrow: biweeklyEyebrow((week?.week ?? 1), plan.durationWeeks),
     title: "O que muda agora",
-    body: `Esta quinzena entra em ${mesoLabel}: ${mesoDescription.charAt(0).toLowerCase()}${mesoDescription.slice(1).replace(/\.$/, "")}. Sem técnica especial publicada para esta semana; siga as séries do treino.`,
+    body: `Esta semana entra em ${mesoLabel}: ${mesoDescription.charAt(0).toLowerCase()}${mesoDescription.slice(1).replace(/\.$/, "")}. Sem técnica especial publicada para esta semana; siga as séries do treino.`,
   };
 }
 
@@ -327,9 +532,13 @@ export function resolveWorkoutForCycleWeek<
   startDate?: string | null,
   durationWeeks?: number | null,
   today: Date = new Date(),
+  selectedWeek?: number | null,
 ): ResolvedWeeklyWorkout<TWorkout> | null {
   if (!workout) return null;
-  const week = currentWeekIndex(startDate, durationWeeks || 6, today) + 1;
+  const duration = durationWeeks || 6;
+  const week = selectedWeek && selectedWeek > 0
+    ? Math.min(Math.round(selectedWeek), duration)
+    : currentWeekIndex(startDate, duration, today) + 1;
   const exercises = workout.exercises.map((exercise) => resolveExerciseForWeek(exercise, week)) as TWorkout["exercises"];
   const active = exercises
     .map((exercise) => exercise.weekly_prescription?.find((item) => Number(item.week) === week))

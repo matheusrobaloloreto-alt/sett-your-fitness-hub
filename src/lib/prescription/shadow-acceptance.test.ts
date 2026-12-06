@@ -99,8 +99,8 @@ describe("B7 — shadow hardening (lógica pura)", () => {
   it("13) mede volume_by_group_delta (objeto de deltas numéricos)", () => {
     const cmp = cmpFor({ objective: "hipertrofia", fitnessLevel: "intermediario", daysPerWeek: 4 });
     expect(typeof cmp.diff.volume_by_group_delta).toBe("object");
-    // 'costas' existe no plano atual e no novo => delta é número
-    expect(typeof cmp.diff.volume_by_group_delta["costas"]).toBe("number");
+    // O alias histórico Costas contribui para o slug anatômico dorsal.
+    expect(typeof cmp.diff.volume_by_group_delta["dorsal"]).toBe("number");
   });
   it("14) mede timing_ms", () => {
     const cmp = cmpFor({ objective: "hipertrofia", fitnessLevel: "intermediario", daysPerWeek: 4 }, { timingMs: 42 });
@@ -123,7 +123,7 @@ describe("B7 — contract tests estáticos da edge (Deno; não executável no Vi
   });
   it("5) STATIC: resposta serve o planJson preenchido pelo engine v1", () => {
     expect(EDGE.includes("planJson = engineOutput.plan")).toBe(true);
-    expect(EDGE.includes("JSON.stringify({ id: planId, plan: planJson, updated_at: persistence.data.updated_at })")).toBe(true);
+    expect(EDGE).toMatch(/JSON\.stringify\(\{ id: planId, plan: planJson, updated_at: persistence\.data\.updated_at[, }]/);
   });
   it("6) STATIC: erro no shadow é capturado (try/catch dedicado)", () => {
     expect(EDGE.includes("catch (shadowError)")).toBe(true);
@@ -138,6 +138,6 @@ describe("B7 — contract tests estáticos da edge (Deno; não executável no Vi
     expect(EDGE.includes("ANTHROPIC_API_KEY")).toBe(true);
   });
   it("19) STATIC: contrato de resposta padrão inclui id, plano e versão para edição CAS", () => {
-    expect(EDGE.includes("JSON.stringify({ id: planId, plan: planJson, updated_at: persistence.data.updated_at })")).toBe(true);
+    expect(EDGE).toMatch(/JSON\.stringify\(\{ id: planId, plan: planJson, updated_at: persistence\.data\.updated_at[, }]/);
   });
 });

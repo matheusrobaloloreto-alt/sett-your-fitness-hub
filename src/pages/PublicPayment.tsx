@@ -1,5 +1,5 @@
-import { useState, useEffect, useRef } from "react";
-import { useParams } from "react-router-dom";
+import { useState, useEffect, useRef, useCallback } from "react";
+import { Link, useParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -7,7 +7,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useToast } from "@/hooks/use-toast";
 import { CheckCircle, Copy, CreditCard, QrCode, Loader2, Check, ShieldCheck, Lock } from "lucide-react";
-import bnLogo from "@/assets/bn-logo.png";
+import { maxInstallmentsForPlanDuration } from "../../supabase/functions/_shared/payment-installments";
+import { DEFAULT_COMPANY_PRODUCT_SETTINGS } from "@/lib/companyProductSettings";
+import { safePublicUrl } from "@/lib/platformSettingsClient";
 import { applyTheme } from "@/contexts/ThemeContext";
 import { formatCPF, formatCEP, formatPhone } from "@/lib/masks";
 
@@ -36,12 +38,6 @@ interface PlanOption {
   price: number;
   duration_weeks: number;
   description: string | null;
-}
-
-function getMaxInstallments(durationWeeks: number): number {
-  if (durationWeeks <= 6) return 1;
-  if (durationWeeks <= 24) return 6;
-  return 12;
 }
 
 function formatBRL(value: number): string {
@@ -78,6 +74,10 @@ export default function PublicPayment() {
 
   const [student, setStudent] = useState<any>(null);
   const [logoSrc, setLogoSrc] = useState<string | null>(null);
+  const [business, setBusiness] = useState(DEFAULT_COMPANY_PRODUCT_SETTINGS.business);
+  const [companyName, setCompanyName] = useState("");
+  const [companySlug, setCompanySlug] = useState("");
+  const [publicLinks, setPublicLinks] = useState({ terms_url: "", privacy_url: "" });
   const [notFound, setNotFound] = useState(false);
   const [step, setStep] = useState<Step>("select_plan");
   const [loading, setLoading] = useState(false);
@@ -94,7 +94,10 @@ export default function PublicPayment() {
   const [pixPayload, setPixPayload] = useState("");
   const [pixPaymentId, setPixPaymentId] = useState("");
   const pollingRef = useRef<number | null>(null);
-  const pollAttemptsRef = useRef<number>(0);
+  const stopPixPolling = useCallback(() => {
+    if (pollingRef.current !== null) window.clearInterval(pollingRef.current);
+    pollingRef.current = null;
+  }, []);
 
   // Card state
   const [cardForm, setCardForm] = useState({
@@ -160,6 +163,10 @@ export default function PublicPayment() {
       });
       if (error || !data?.student) { setNotFound(true); setLoadingPlans(false); return; }
       const s = data.student;
+      setBusiness(data.business || DEFAULT_COMPANY_PRODUCT_SETTINGS.business);
+      setCompanyName(data.publicBrand?.company_name || data.company?.name || "");
+      setCompanySlug(/^[a-z0-9]+(-[a-z0-9]+)*$/.test(data.company?.slug || "") ? data.company.slug : "");
+      setPublicLinks({ terms_url: safePublicUrl(data.publicBrand?.terms_url) || "", privacy_url: safePublicUrl(data.publicBrand?.privacy_url) || "" });
       setStudent(s);
       setBillingCountryCode(String(s.billing_country_code || s.country_code || "").toUpperCase());
       const isBrazilianBilling = String(s.billing_country_code || s.country_code || "").toUpperCase() === "BR";
@@ -187,10 +194,8 @@ export default function PublicPayment() {
 
     loadAll();
 
-    return () => {
-      if (pollingRef.current) clearInterval(pollingRef.current);
-    };
-  }, [token]);
+    return stopPixPolling;
+  }, [token, stopPixPolling]);
 
   useEffect(() => {
     const onVisibilityChange = () => {
@@ -233,7 +238,8 @@ export default function PublicPayment() {
     }
   };
 
-  const maxInstallments = getMaxInstallments(planDurationWeeks);
+  const maxInstallments = maxInstallmentsForPlanDuration(planDurationWeeks, business);
+  useEffect(() => { setInstallments(1); }, [maxInstallments, selectedPlanOptionId]);
 
   const saveBrazilianBillingProfile = async () => {
     const cpfDigits = cardForm.cpfCnpj.replace(/\D/g, "");
@@ -332,19 +338,34 @@ export default function PublicPayment() {
       setPixPayload(payload);
       setStep("pix");
 
-      pollAttemptsRef.current = 0;
-      pollingRef.current = window.setInterval(async () => {
-        pollAttemptsRef.current += 1;
+      stopPixPolling();
+      let pollAttempts = 0;
+      let checkingStatus = false;
+      const intervalId = window.setInterval(async () => {
+        pollAttempts += 1;
         // Para de pollar após ~15 min (90 × 10s) para não rodar indefinidamente em background.
-        if (pollAttemptsRef.current > 90) {
-          if (pollingRef.current) clearInterval(pollingRef.current);
+        if (pollAttempts > 90) {
+          stopPixPolling();
           toast({ title: "Tempo de espera esgotado", description: "Se você já pagou, a confirmação chega em instantes. Pode atualizar a página." });
           return;
         }
+        if (checkingStatus) return;
+        checkingStatus = true;
         try {
           const { status } = await callAsaas(token, "get-payment-status", { paymentId });
+          if (pollingRef.current !== intervalId) return;
+          if (status === "DELETED") {
+            stopPixPolling();
+            abandonedRecordedRef.current = true;
+            setPixImage("");
+            setPixPayload("");
+            setPixPaymentId("");
+            setStep("choose");
+            toast({ title: "Cobrança Pix cancelada", description: "Confira as opções de pagamento ou fale com a equipe." });
+            return;
+          }
           if (status === "RECEIVED" || status === "CONFIRMED") {
-            if (pollingRef.current) clearInterval(pollingRef.current);
+            stopPixPolling();
             abandonedRecordedRef.current = true;
             await recordRecoveryEvent(token, "payment_completed", {
               method: "PIX",
@@ -352,13 +373,16 @@ export default function PublicPayment() {
               plan_name: planName,
               amount: planValue,
               asaas_payment_id: paymentId,
-            }, selectedPlanOptionId);
+            }, selectedPlanOptionId, paymentId);
             setStep("success");
           }
         } catch {
           // A próxima tentativa de polling reconcilia falhas transitórias.
+        } finally {
+          checkingStatus = false;
         }
       }, 10000);
+      pollingRef.current = intervalId;
     } catch (err: any) {
       toast({ title: "Erro ao gerar Pix", description: err.message, variant: "destructive" });
     } finally {
@@ -498,7 +522,7 @@ export default function PublicPayment() {
             </p>
             {!isRenewal && (
               <p className="text-xs text-muted-foreground font-sans">
-                A avaliação e o início do treino serão conduzidos em até 5 dias úteis.
+                Após receber o material completo, a equipe tem até 2 dias úteis para avaliar e até {Math.max(2, business.assessment_sla_business_days)} dias úteis para entregar a primeira prescrição.
               </p>
             )}
           </CardContent>
@@ -527,7 +551,8 @@ export default function PublicPayment() {
     <div className="min-h-screen bg-background">
       <div className="max-w-lg mx-auto px-4 py-8 space-y-6">
         <div className="text-center space-y-3">
-          <img src={logoSrc || bnLogo} alt="Logo" className="h-16 mx-auto object-contain" />
+          {logoSrc ? <img src={logoSrc} alt={companyName || "Logo"} className="h-16 mx-auto object-contain" /> : <p className="text-xl font-semibold">{companyName}</p>}
+          <nav className="flex flex-wrap justify-center gap-4 text-sm">{publicLinks.terms_url ? <a href={publicLinks.terms_url} target="_blank" rel="noopener noreferrer">Termos</a> : companySlug && <Link to={`/empresa/${companySlug}/termos`}>Termos</Link>}{publicLinks.privacy_url ? <a href={publicLinks.privacy_url} target="_blank" rel="noopener noreferrer">Privacidade</a> : companySlug && <Link to={`/empresa/${companySlug}/privacidade`}>Privacidade</Link>}{companySlug && <Link to={`/empresa/${companySlug}/suporte`}>Suporte</Link>}</nav>
           <h1 className="text-4xl text-primary">
             {isRenewal ? "RENOVAÇÃO" : "PAGAMENTO"}
           </h1>
@@ -693,7 +718,7 @@ export default function PublicPayment() {
               <p className="text-xs text-muted-foreground">
                 QR Code dinâmico e cobrança identificada emitidos pelo Asaas.
               </p>
-              <Button variant="ghost" size="sm" onClick={() => { if (pollingRef.current) clearInterval(pollingRef.current); setStep("choose"); }}>
+              <Button variant="ghost" size="sm" onClick={() => { stopPixPolling(); setStep("choose"); }}>
                 ← Voltar
               </Button>
             </CardContent>

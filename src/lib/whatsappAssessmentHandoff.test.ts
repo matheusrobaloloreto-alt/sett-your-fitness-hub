@@ -4,7 +4,9 @@ import { describe, expect, it } from "vitest";
 import {
   clearWhatsAppAssessmentHandoff,
   persistWhatsAppAssessmentHandoff,
+  resolveStudioWhatsAppAssessmentHandoff,
   resolveWhatsAppAssessmentHandoff,
+  resolveWhatsAppAssessmentReturnTo,
   type WhatsAppAssessmentVideoHandoff,
 } from "./whatsappAssessmentHandoff";
 
@@ -35,6 +37,65 @@ const handoff: WhatsAppAssessmentVideoHandoff = {
   mediaStoragePath: "company-1/chat-1/video.mp4",
 };
 
+describe("WhatsApp assessment return navigation", () => {
+  const profilePath = "/admin/students/student-1";
+  const chatPath = "/admin/whatsapp-chat?chatId=chat-1&filter=with%20video#message-1";
+  const locationFor = (path: string) => new URL(path, "https://sett.invalid");
+  const transferToProfile = (from: string) => {
+    const returnTo = resolveWhatsAppAssessmentReturnTo(locationFor(from), profilePath);
+    const search = new URLSearchParams({ tab: "integrada" });
+    if (returnTo) search.set("returnTo", returnTo);
+    return `${profilePath}?${search.toString()}`;
+  };
+
+  it("keeps repeated transfers at one return target with the original chat query and hash", () => {
+    const firstTransfer = transferToProfile(chatPath);
+    let currentPath = firstTransfer;
+
+    for (let transfer = 0; transfer < 5; transfer += 1) {
+      currentPath = transferToProfile(currentPath);
+      expect(currentPath).toBe(firstTransfer);
+      expect(locationFor(currentPath).searchParams.get("returnTo")).toBe(chatPath);
+    }
+  });
+
+  it("unwraps an existing recursive profile chain to the original return target", () => {
+    let nestedPath = chatPath;
+    for (let transfer = 0; transfer < 5; transfer += 1) {
+      nestedPath = `${profilePath}?tab=integrada&returnTo=${encodeURIComponent(nestedPath)}#avaliacao`;
+    }
+
+    expect(resolveWhatsAppAssessmentReturnTo(locationFor(nestedPath), profilePath)).toBe(chatPath);
+    expect(transferToProfile(nestedPath)).toBe(transferToProfile(chatPath));
+  });
+
+  it("uses the normal profile fallback when a same-profile chain has no return destination", () => {
+    const selfPath = `${profilePath}?tab=integrada#avaliacao`;
+    const nestedPath = `${profilePath}/?returnTo=${encodeURIComponent(selfPath)}`;
+
+    expect(resolveWhatsAppAssessmentReturnTo(locationFor(selfPath), profilePath)).toBeNull();
+    expect(transferToProfile(nestedPath)).toBe(`${profilePath}?tab=integrada`);
+    expect(transferToProfile(transferToProfile(nestedPath))).toBe(`${profilePath}?tab=integrada`);
+  });
+
+  it("preserves other routes and student profiles, including their existing return query and hash", () => {
+    const otherProfile = "/admin/students/student-2?tab=program&returnTo=%2Fadmin%2Fstudents#treino";
+    const chatWithBackslashes = "/admin/whatsapp-chat?search=a\\b#message\\1";
+
+    expect(resolveWhatsAppAssessmentReturnTo(locationFor(chatPath), profilePath)).toBe(chatPath);
+    expect(resolveWhatsAppAssessmentReturnTo(locationFor(otherProfile), profilePath)).toBe(otherProfile);
+    expect(resolveWhatsAppAssessmentReturnTo(locationFor(chatWithBackslashes), profilePath)).toBe(chatWithBackslashes);
+  });
+
+  it.each(["https://example.com/path", "//example.com/path", "/\\example.com/path", "/\n/example.com/path", "/\t/example.com/path", "/\r/example.com/path", "javascript:alert(1)"])(
+    "uses the normal profile fallback for an unsafe nested return target %s",
+    (returnTo) => {
+      const currentPath = `${profilePath}?returnTo=${encodeURIComponent(returnTo)}`;
+      expect(resolveWhatsAppAssessmentReturnTo(locationFor(currentPath), profilePath)).toBeNull();
+    },
+  );
+});
+
 describe("WhatsApp -> Studio assessment handoff", () => {
   it("transfers stable chat, message and student ids plus the persisted media path", async () => {
     const [chat, studio] = await Promise.all([
@@ -48,9 +109,19 @@ describe("WhatsApp -> Studio assessment handoff", () => {
     expect(chat).toContain("studentId: selectedChat.student_id");
     expect(chat).toContain("mediaStoragePath: msg.media_storage_path || null");
     expect(chat).toContain("persistWhatsAppAssessmentHandoff(handoff)");
-    expect(studio).toContain("resolveWhatsAppAssessmentHandoff(location.state)");
+    expect(chat).toContain('tab: "integrada"');
+    expect(chat).toContain("returnTo");
+    expect(chat).toContain("`/${studioRoutePrefix}/students/${selectedChat.student_id}?${targetSearch.toString()}`");
+    expect(chat).not.toContain("`/${studioRoutePrefix}/studio`");
+    expect(studio).toContain("resolveStudioWhatsAppAssessmentHandoff(location.state, { embeddedStudentId })");
+    expect(studio.indexOf("resolveStudioWhatsAppAssessmentHandoff(location.state, { embeddedStudentId })")).toBeLessThan(
+      studio.indexOf("if (isEmbedded) return;"),
+    );
+    expect(studio).toContain('setTab("avaliacao")');
     expect(studio).toContain("clearWhatsAppAssessmentHandoff()");
+    expect(studio).toContain("delete state.whatsappAssessmentHandoff");
     expect(chat).not.toContain("fallbackUrl: mediaSrc");
+    expect(chat).not.toContain("navigate(`/${studioRoutePrefix}/studio`");
   });
 
   it("restores the selected student and video after a full-page navigation loses history.state", () => {
@@ -90,9 +161,26 @@ describe("WhatsApp -> Studio assessment handoff", () => {
     expect(() => clearWhatsAppAssessmentHandoff(blockedStorage)).not.toThrow();
   });
 
-  it("validates tenant, student, chat and message before loading private media", async () => {
-    const assessment = await read("src/components/VideoAssessment.tsx");
+  it("accepts embedded Studio handoffs only for the currently opened student", () => {
+    expect(resolveStudioWhatsAppAssessmentHandoff(
+      { whatsappAssessmentHandoff: handoff },
+      { embeddedStudentId: "student-1", now: 1_001 },
+    )).toEqual(handoff);
 
+    expect(resolveStudioWhatsAppAssessmentHandoff(
+      { whatsappAssessmentHandoff: handoff },
+      { embeddedStudentId: "student-2", now: 1_001 },
+    )).toBeNull();
+  });
+
+  it("validates tenant, student, chat and message before loading private media", async () => {
+    const [assessment, component] = await Promise.all([
+      read("src/lib/whatsappAssessmentVideo.ts"),
+      read("src/components/VideoAssessment.tsx"),
+    ]);
+
+    expect(component).toContain('import { resolveWhatsAppAssessmentVideoBlob } from "@/lib/whatsappAssessmentVideo"');
+    expect(component).toContain("await resolveWhatsAppAssessmentVideoBlob({");
     expect(assessment).toContain('.from("whatsapp_chats")');
     expect(assessment).toContain('.eq("company_id", companyId)');
     expect(assessment).toContain('.eq("student_id", studentId)');
@@ -128,5 +216,15 @@ describe("WhatsApp -> Studio assessment handoff", () => {
     expect(assessment).toContain("const isCurrentRequest = () => initialVideoRequestRef.current === requestVersion");
     expect(assessment).toContain("if (!shouldContinue()) return false");
     expect(assessment).toContain("if (initialVideoRequestRef.current === requestVersion) initialVideoRequestRef.current += 1");
+  });
+
+  it("lets the embedded student Studio consume only handoffs for the same profile student", async () => {
+    const studio = await read("src/pages/admin/PrescriptionStudio.tsx");
+
+    expect(studio).not.toContain("if (isEmbedded) return;\n    const handoff = resolveWhatsAppAssessmentHandoff(location.state)");
+    expect(studio).toContain("if (embeddedStudentId && handoff.studentId !== embeddedStudentId) return;");
+    expect(studio).toContain("if (!embeddedStudentId) setStudentId(handoff.studentId)");
+    expect(studio).toContain('setTab("avaliacao")');
+    expect(studio).toContain("setPendingWhatsAppVideo(handoff)");
   });
 });

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { assertInstallmentCountAllowed, maxInstallmentsForPlanDuration } from "../../supabase/functions/_shared/payment-installments";
 
 const uiSource = readFileSync("src/pages/PublicPayment.tsx", "utf8");
 const edgeSource = readFileSync("supabase/functions/asaas-integration/index.ts", "utf8");
@@ -12,6 +13,10 @@ const webhookSource = readFileSync("supabase/functions/asaas-webhook/index.ts", 
 const migrationSource = readFileSync("supabase/migrations/20260831193000_harden_payment_checkout_orders.sql", "utf8");
 const lifecycleMigrationSource = readFileSync(
   "supabase/migrations/20260901123000_atomic_payment_lifecycle.sql",
+  "utf8",
+);
+const renewalScheduleFixSource = readFileSync(
+  "supabase/migrations/20260909154800_fix_paid_renewal_cycle_window.sql",
   "utf8",
 );
 const paymentContextSource = readFileSync(
@@ -91,10 +96,21 @@ describe("public credit-card checkout contract", () => {
     expect(uiSource).toContain('disabled={loading || billingCountryCode !== "BR"}');
   });
 
-  it("enforces 1x, 6x and 12x limits on the server from the plan duration", () => {
-    expect(edgeSource).toContain("maxInstallmentsForPlanDuration");
+  it("enforces the typed company installment policy from the authoritative plan duration", () => {
+    expect(edgeSource).toContain("assertInstallmentCountAllowed");
+    expect(edgeSource).toContain("getCompanyProductSettings(supabaseAdmin as unknown as SettingsReadClient, student.company_id)");
     expect(edgeSource).toContain("plan.duration_weeks");
     expect(installmentSource).toContain("Quantidade de parcelas não permitida para este plano");
+    for (const [weeks,limit] of [[6,1],[24,6],[48,12]]) {
+      expect(maxInstallmentsForPlanDuration(weeks)).toBe(limit);
+      expect(assertInstallmentCountAllowed(limit,weeks)).toBe(limit);
+      expect(() => assertInstallmentCountAllowed(limit+1,weeks)).toThrow();
+    }
+    const policy = { installments_short:1,installments_medium:3,installments_long:8 };
+    expect(assertInstallmentCountAllowed(3,24,policy)).toBe(3);
+    expect(() => assertInstallmentCountAllowed(4,24,policy)).toThrow();
+    expect(() => assertInstallmentCountAllowed(9,48,policy)).toThrow();
+    expect(maxInstallmentsForPlanDuration(12,policy)).toBe(1);
   });
 
   it("uses the authoritative total for installments and never trusts a client installment value", () => {
@@ -148,8 +164,8 @@ describe("public credit-card checkout contract", () => {
   it("does not infer the paid plan from the student's current selection during sync", () => {
     const start = edgeSource.indexOf("async function syncPayments");
     const handler = edgeSource.slice(start);
-    expect(handler).toContain('existing.plan_id && existing.company_id');
-    expect(handler).not.toContain("applyPaymentStatusEffects(student.id, ap.status, ap.id, student.selected_plan_id");
+    expect(handler).toContain("applyPaymentStatusEffects(student.id, providerStatus, ap.id, existing.plan_id, existing.company_id)");
+    expect(handler).not.toContain("student.selected_plan_id");
     expect(migrationSource).not.toContain("set plan_id = s.selected_plan_id");
   });
 
@@ -157,7 +173,9 @@ describe("public credit-card checkout contract", () => {
     const start = edgeSource.indexOf("async function applyPaymentStatusEffects");
     const end = edgeSource.indexOf("async function getPaymentStatus", start);
     const handler = edgeSource.slice(start, end);
-    expect(handler.match(/\.eq\("company_id", companyId\)/g)?.length).toBeGreaterThanOrEqual(3);
+    expect(handler).toContain('rpc("apply_asaas_payment_reversal"');
+    expect(handler).toContain("_company_id: companyId");
+    expect(handler).toContain("_asaas_payment_id: asaasPaymentId");
   });
 
   it("blocks confirmed fallback lifecycle when the immutable paid plan is missing", () => {
@@ -165,8 +183,17 @@ describe("public credit-card checkout contract", () => {
     expect(edgeSource).toContain("Pagamento confirmado, mas o plano pago precisa de conciliação manual");
   });
 
+  it("keeps initial checkout links separate and shares one payment key per renewal", () => {
+    expect(paymentContextSource).toContain('action === "create-renewal-link"');
+    expect(paymentContextSource).toContain('.is("renewal_of_enrollment_id", null)');
+    expect(registrationSource).toContain('.is("renewal_of_enrollment_id", null)');
+    expect(edgeSource).toContain("body.renewalOfEnrollmentId = link.renewal_of_enrollment_id");
+    expect(edgeSource.match(/checkout:\$\{body.checkoutToken\}:renewal/g)).toHaveLength(2);
+    expect(edgeSource.match(/assertRenewalPaymentChoice\(existingPayment/g)).toHaveLength(2);
+  });
+
   it("applies the local lifecycle before reused or reconciled paid checkouts return success", () => {
-    expect(edgeSource.match(/\.select\("id, student_id, company_id, plan_id, asaas_payment_id, status, invoice_url"\)/g))
+    expect(edgeSource.match(/\.select\("id, student_id, company_id, plan_id, asaas_payment_id, status, invoice_url, billing_type, installment_count"\)/g))
       .toHaveLength(2);
     expect(edgeSource.match(/await applyExistingPaymentLifecycle\(/g)?.length).toBe(4);
 
@@ -187,16 +214,32 @@ describe("public credit-card checkout contract", () => {
     expect(lifecycle.indexOf('"apply_paid_payment_lifecycle"')).toBeLessThan(
       lifecycle.indexOf("await claimFunnelEvent"),
     );
-    expect(lifecycle).toContain("_assessment_due_date: isoDate(dueDate)");
     expect(edgeSource.match(/await ensureEnrollmentExists\(/g)).toBeNull();
 
     expect(lifecycleMigrationSource).toContain("for update");
     expect(lifecycleMigrationSource).toContain("lifecycle_applied_at");
     expect(lifecycleMigrationSource).toContain("v_payment.lifecycle_applied_at is not null");
     expect(lifecycleMigrationSource).toContain("set end_date = v_new_end");
-    expect(lifecycleMigrationSource).toContain("when v_first_activation then _assessment_due_date::timestamptz");
     expect(lifecycleMigrationSource).not.toContain("_business_date + 5");
     expect(lifecycleMigrationSource).toContain("lifecycle_enrollment_id = v_enrollment_id");
     expect(lifecycleMigrationSource).toContain("return query select v_enrollment_id, v_first_activation, false");
+  });
+
+  it("keeps the paid RPC argument but never derives assessment timing from payment", () => {
+    for (const source of [edgeSource, webhookSource]) {
+      expect(source).toContain("_assessment_due_date: null");
+      expect(source).not.toMatch(/assessmentDeadline|formattedDueDate|assessment_due_at:/);
+      expect(source).toContain("assessment_instructions:${asaasPaymentId}");
+      expect(source).toMatch(/if \([\s\n]*isFirstActivation\b/);
+    }
+  });
+
+  it("starts a paid renewal after the financial term instead of a stale cycle tail", () => {
+    expect(renewalScheduleFixSource).toContain("create or replace function public.apply_paid_payment_lifecycle");
+    expect(renewalScheduleFixSource).toContain("v_cycle_start := v_extension_start + 1");
+    expect(renewalScheduleFixSource).not.toContain("v_cycle_start := coalesce(v_last_cycle_end + 1");
+    expect(renewalScheduleFixSource).not.toContain("v_last_cycle_end");
+    expect(renewalScheduleFixSource).toContain("v_new_end := v_extension_start + v_plan_days");
+    expect(renewalScheduleFixSource).toContain("lifecycle_applied_at");
   });
 });

@@ -1,4 +1,12 @@
+import { acknowledgeDashboardFeedback, loadDashboardFeedbackOrigin, readVerifiedFeedbackMessage } from "./dashboard-feedback.ts";
+import { completeStudentLoginClaim, claimStudentLoginGeneration, issueStudentLoginToken, loadStudentLoginSnapshot, LoginPreflightError, verifyStudentLoginToken } from "../_shared/student-login-credentials.ts";
+import { dispatchMessageSequence } from "../_shared/message-sequence.ts";
+import { attributeManualWhatsAppEcho } from "../_shared/whatsappManualAttribution.ts";
+import { validateRenderedMessageParts, type MessagePart } from "../_shared/company-product-settings.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { requireCompanyFeature } from "../_shared/company-feature-entitlements.ts";
+import { HttpError } from "../_shared/tenant-auth.ts";
+import { formatSignedWhatsAppMessage, normalizeWhatsAppSignatureName } from "../_shared/whatsappSignature.ts";
 import {
   directWhatsAppJidVariants,
   evolutionTextRecipient,
@@ -15,7 +23,6 @@ import {
   validateOutboundWhatsAppMedia,
 } from "../_shared/whatsappMedia.ts";
 import {
-  providerConnectionState,
   providerIssueFromResponse,
   type WhatsAppProviderIssue,
 } from "../_shared/whatsappProviderState.ts";
@@ -25,6 +32,13 @@ import {
   probeZapiFallback,
   safeProviderHost,
 } from "../_shared/whatsappProviderDiagnostics.ts";
+import {
+  connectionProviderFailure,
+  type ConnectionProviderError,
+  probeWhatsAppConnection,
+  readWhatsAppConnectionState,
+  readWhatsAppCreationEvidence,
+} from "../_shared/whatsappConnectionProbe.ts";
 import {
   isTransientWhatsAppEditCommitError,
   messageEditEligibility,
@@ -41,7 +55,7 @@ const corsHeaders = {
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...corsHeaders, "Content-Type": "application/json" },
+    headers: { ...corsHeaders, "Content-Type": "application/json", "Cache-Control": "no-store" },
   });
 }
 
@@ -280,7 +294,7 @@ Deno.serve(async (req) => {
     const token = authHeader.replace("Bearer ", "");
     const { data: claimsData, error: claimsError } = await anonClient.auth
       .getClaims(token);
-    if (claimsError || !claimsData?.claims) {
+    if (claimsError || !claimsData?.claims || claimsData.claims.is_anonymous === true) {
       return json({ error: "Unauthorized" }, 401);
     }
 
@@ -314,6 +328,9 @@ Deno.serve(async (req) => {
 
     const body = await req.json();
     const { action, companyId: bodyCompanyId } = body;
+    if (body.loginAccess != null && action !== "send-message") {
+      throw new LoginPreflightError("student_login_preflight_required",400);
+    }
 
     // Restrict instance/admin actions to admin/master only
     const adminOnlyActions = new Set([
@@ -358,6 +375,47 @@ Deno.serve(async (req) => {
     // bypasses RLS, so without this check a trusted bodyCompanyId would allow cross-tenant access.
     if (!hasMaster && resolvedCompanyId !== userCompanyId) {
       return json({ error: "Forbidden: company mismatch" }, 403);
+    }
+    // Access/contact preflight has no messaging effect and remains available for
+    // explicit copy/generation even without a WhatsApp provider/entitlement.
+    if(action !== "preflight-student-login") {
+      await requireCompanyFeature(adminClient, resolvedCompanyId, "hasWhatsApp");
+    }
+    if((action === "preflight-student-login" || body.loginAccess != null) && !hasMaster) {
+      const member=await adminClient.rpc("is_company_staff",{_user_id:userId,_company_id:resolvedCompanyId});
+      if(member.error)throw new LoginPreflightError("student_login_preflight_unavailable",503);
+      if(member.data!==true)return json({error:"Forbidden"},403);
+    }
+
+    const usesDashboardFeedback = action === "workout-feedback-origin" || action === "acknowledge-workout-feedback"
+      || (action === "send-message" && body.dashboardFeedbackId != null);
+    if (usesDashboardFeedback && !isPrivileged) {
+      const permittedRoles = [hasCoord && "coordinator", hasTrainer && "trainer"].filter(Boolean);
+      const { data: permission, error } = await adminClient.from("role_permissions").select("role")
+        .eq("company_id", resolvedCompanyId).eq("module", "whatsapp").eq("enabled", true)
+        .in("role", permittedRoles).limit(1).maybeSingle();
+      if (error || !permission) return json({ error: "Acesso ao WhatsApp indisponível." }, 403);
+    }
+    const dashboardFeedback = usesDashboardFeedback
+      ? await loadDashboardFeedbackOrigin(anonClient, adminClient, resolvedCompanyId, body.dashboardFeedbackId)
+      : null;
+    if (action === "workout-feedback-origin" && dashboardFeedback) {
+      const { origin, message } = dashboardFeedback;
+      return json({ chatId: origin.chat_id, studentId: origin.student_id, message });
+    }
+    if (action === "acknowledge-workout-feedback" && dashboardFeedback) {
+      const { origin } = dashboardFeedback;
+      if (origin.reviewed_at) return json({ reviewed: true });
+      const { data: instance, error } = await adminClient.from("whatsapp_instances")
+        .select("instance_name").eq("company_id", resolvedCompanyId).eq("id", origin.instance_id)
+        .eq("status", "connected").maybeSingle();
+      if (error || !instance?.instance_name || !evoUrl || !evoKey) {
+        throw new HttpError(409, "A instância original do WhatsApp está indisponível.");
+      }
+      return json(await acknowledgeDashboardFeedback({
+        db: adminClient, binding: dashboardFeedback, userId, feedbackId: body.dashboardFeedbackId,
+        providerUrl: `${evoUrl}/message/sendReaction/${encodeURIComponent(instance.instance_name)}`, headers: evoHeaders,
+      }));
     }
 
     // SECURITY (IDOR): when a chatId is supplied, ensure it belongs to this company
@@ -415,6 +473,20 @@ Deno.serve(async (req) => {
       });
     };
 
+    // This action is read-only and deliberately precedes all provider configuration,
+    // connection probes, message writes and credential generation.
+    if (action === "preflight-student-login") {
+      const snapshot = await loadStudentLoginSnapshot(adminClient, {
+        companyId: resolvedCompanyId, studentId: body.studentId,
+        chatId: body.chatId ?? null, remoteJid: body.remoteJid ?? null,
+      });
+      const issued = await issueStudentLoginToken(snapshot, userId,
+        Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "");
+      return json({ready:true,companyId:snapshot.companyId,studentId:snapshot.studentId,
+        chatId:snapshot.chatId,remoteJid:snapshot.remoteJid,stateFingerprint:snapshot.stateHash,
+        preflightToken:issued.token,expiresAt:issued.expiresAt});
+    }
+
     // Read/unread is application state and must not depend on the external
     // WhatsApp provider being online. The service-role update is safe only
     // after the authenticated tenant and chat ownership checks above.
@@ -455,9 +527,22 @@ Deno.serve(async (req) => {
 
     const outboundActions = new Set([
       "send-message",
+      "send-message-sequence",
       "send-media",
       "edit-message",
     ]);
+    let signatureName: string | null = null;
+    if ((action === "send-message" || action === "send-media" || action === "send-message-sequence") && body.signMessages === true) {
+      const { data: profile, error: profileError } = await adminClient.from("profiles")
+        .select("full_name").eq("user_id", userId).maybeSingle();
+      signatureName = normalizeWhatsAppSignatureName(profile?.full_name || "") || null;
+      if (profileError || !signatureName) {
+        return json({
+          error: "Preencha seu nome no perfil antes de assinar mensagens.",
+          code: "whatsapp_signature_name_missing",
+        }, 400);
+      }
+    }
     if (
       outboundActions.has(action) && boundChat && !boundChat.instance_id
     ) {
@@ -535,51 +620,27 @@ Deno.serve(async (req) => {
       if (data?.id) persistedInstanceId = data.id;
     };
 
+    const probeConnection = () => probeWhatsAppConnection({
+      baseUrl: evoUrl,
+      instanceName,
+      headers: evoHeaders,
+    });
+    const connectionErrorResponse = (failure: ConnectionProviderError) => json({
+      status: "unknown",
+      code: failure.issue,
+      error: "Não foi possível verificar a conexão do WhatsApp no provedor. Tente novamente mais tarde.",
+    }, providerIssueHttpStatus(failure.issue));
+
     const verifyLiveOutboundInstance = async () => {
-      let response: Response;
-      try {
-        response = await fetch(
-          `${evoUrl}/instance/connectionState/${instanceName}`,
-          {
-            headers: evoHeaders,
-          },
-        );
-      } catch {
-        return {
-          ok: false as const,
-          issue: "whatsapp_provider_failure" as WhatsAppProviderIssue,
-        };
+      const probe = await probeConnection();
+      if (probe.kind === "provider_error") {
+        return { ok: false as const, issue: probe.issue };
       }
-
-      const rawBody = await response.text().catch(() => "");
-      if (!response.ok) {
-        const issue = response.status === 404
-          ? "whatsapp_instance_missing" as const
-          : providerIssueFromResponse(response.status, rawBody);
-        if (
-          issue === "whatsapp_instance_not_connected" ||
-          issue === "whatsapp_instance_missing"
-        ) {
-          await persistInstance({
-            status: "disconnected",
-            phone_number: null,
-            qr_code: null,
-          });
-        }
-        return { ok: false as const, issue };
+      if (probe.kind === "missing") {
+        await persistInstance({ status: "disconnected", phone_number: null, qr_code: null });
+        return { ok: false as const, issue: "whatsapp_instance_missing" as const };
       }
-
-      let payload: unknown = null;
-      try {
-        payload = rawBody ? JSON.parse(rawBody) : null;
-      } catch {
-        return {
-          ok: false as const,
-          issue: "whatsapp_provider_failure" as WhatsAppProviderIssue,
-        };
-      }
-
-      const state = providerConnectionState(payload);
+      const state = probe.status;
       if (state !== "connected") {
         await persistInstance({
           status: state,
@@ -642,7 +703,7 @@ Deno.serve(async (req) => {
 
     // ─── Helper: create fresh instance ───
     const createFreshInstance = async () => {
-      console.log("[createFreshInstance] Creating instance:", instanceName);
+      console.log("[createFreshInstance] Creating instance");
       const webhookUrl = new URL(
         `${Deno.env.get("SUPABASE_URL")}/functions/v1/whatsapp-webhook`,
       );
@@ -650,6 +711,7 @@ Deno.serve(async (req) => {
       const createRes = await fetch(`${evoUrl}/instance/create`, {
         method: "POST",
         headers: evoHeaders,
+        signal: AbortSignal.timeout(8_000),
         body: JSON.stringify({
           instanceName,
           integration: "WHATSAPP-BAILEYS",
@@ -663,37 +725,32 @@ Deno.serve(async (req) => {
             events: ["MESSAGES_UPSERT", "MESSAGES_SET", "MESSAGES_UPDATE", "CONNECTION_UPDATE"],
           },
         }),
-      });
+      }).catch(() => null);
 
-      if (!createRes.ok) {
-        const errText = await createRes.text();
-        const issue = providerIssueFromResponse(createRes.status, errText);
-        console.error(
-          "[createFreshInstance] provider error:",
-          sanitizeProviderErrorForLog(createRes.status, issue, errText),
-        );
-        return json({
-          ...providerIssueError(issue),
-          error: "Não foi possível iniciar a conexão do WhatsApp no provedor.",
-        }, providerIssueHttpStatus(issue));
+      if (!createRes?.ok) {
+        return connectionErrorResponse(connectionProviderFailure(createRes?.status ?? null));
       }
 
-      const createData = await createRes.json();
+      const createData = await createRes.json().catch(() => null);
+      const evidence = readWhatsAppCreationEvidence(createData, instanceName);
+      if (!evidence) {
+        return connectionErrorResponse(connectionProviderFailure(createRes.status));
+      }
       console.log(
         "[createFreshInstance] provider response:",
         {
-          state: providerConnectionState(createData),
-          hasQr: Boolean(createData?.qrcode?.base64),
+          state: evidence.status,
+          hasQr: Boolean(evidence.qrCode),
         },
       );
       await persistInstance({
-        status: "waiting_qr",
-        qr_code: createData?.qrcode?.base64 || null,
+        status: evidence.status,
+        qr_code: evidence.qrCode,
       });
 
       return json({
-        status: "waiting_qr",
-        qrcode: createData?.qrcode?.base64 || null,
+        status: evidence.status,
+        qrcode: evidence.qrCode,
       });
     };
 
@@ -777,88 +834,53 @@ Deno.serve(async (req) => {
       } catch { /* ignore */ }
     };
 
+    // Connecting or refreshing an existing session never destroys it. Only an
+    // explicit init with independently confirmed absence may create an instance.
+    const connectExistingInstance = async () => {
+      let connectData: any;
+      try {
+        const response = await fetch(
+          `${evoUrl}/instance/connect/${encodeURIComponent(instanceName)}`,
+          { method: "GET", headers: evoHeaders, signal: AbortSignal.timeout(8_000) },
+        );
+        if (!response.ok) return connectionErrorResponse(connectionProviderFailure(response.status));
+        connectData = await response.json();
+      } catch {
+        return connectionErrorResponse(connectionProviderFailure(null));
+      }
+      if (!connectData || typeof connectData !== "object" || Array.isArray(connectData) || connectData.error) {
+        return connectionErrorResponse(connectionProviderFailure(200));
+      }
+      const state = readWhatsAppConnectionState(connectData);
+      if ((Object.hasOwn(connectData, "state") || (connectData.instance && Object.hasOwn(connectData.instance, "state"))) && !state) {
+        return connectionErrorResponse(connectionProviderFailure(200));
+      }
+      const candidate = connectData.base64 ?? connectData.qrcode?.base64;
+      if (candidate != null && typeof candidate !== "string") {
+        return connectionErrorResponse(connectionProviderFailure(200));
+      }
+      const qr = typeof candidate === "string" && candidate.trim() ? candidate : null;
+      if (!state && !qr && !(Number.isInteger(connectData.count) && connectData.count >= 0)) {
+        return connectionErrorResponse(connectionProviderFailure(200));
+      }
+      if (state === "connected") {
+        await persistInstance({ status: "connected", qr_code: null });
+        return json({ status: "connected", qrcode: null });
+      }
+      if (qr) await persistInstance({ status: "waiting_qr", qr_code: qr });
+      return json({ status: "waiting_qr", qrcode: qr });
+    };
+
     // ─── INIT CONNECTION ───
     if (action === "init-connection") {
-      let existsInEvo = false;
-      let evoState = "close";
-      try {
-        const checkRes = await fetch(
-          `${evoUrl}/instance/connectionState/${instanceName}`,
-          {
-            headers: evoHeaders,
-          },
-        );
-        if (checkRes.ok) {
-          existsInEvo = true;
-          const checkData = await checkRes.json();
-          evoState = checkData?.instance?.state || "close";
-        }
-      } catch { /* doesn't exist */ }
-
-      if (!existsInEvo) {
-        return await createFreshInstance();
-      }
-
-      // If already connected, just report
-      if (evoState === "open") {
+      const probe = await probeConnection();
+      if (probe.kind === "provider_error") return connectionErrorResponse(probe);
+      if (probe.kind === "missing") return await createFreshInstance();
+      if (probe.status === "connected") {
         await persistInstance({ status: "connected", qr_code: null });
         return json({ status: "connected" });
       }
-
-      // Try to connect existing instance
-      console.log(
-        "[init-connection] Connecting existing instance:",
-        instanceName,
-      );
-      const connectRes = await fetch(
-        `${evoUrl}/instance/connect/${instanceName}`,
-        {
-          headers: evoHeaders,
-        },
-      );
-
-      if (!connectRes.ok) {
-        const errText = await connectRes.text();
-        const issue = providerIssueFromResponse(connectRes.status, errText);
-        console.error(
-          "[init-connection] connect failed:",
-          sanitizeProviderErrorForLog(connectRes.status, issue, errText),
-        );
-        // Connection endpoint failed — destroy and recreate
-        await destroyInstance();
-        return await createFreshInstance();
-      }
-
-      const connectData = await connectRes.json();
-      console.log(
-        "[init-connection] connect response:",
-        {
-          state: providerConnectionState(connectData),
-          hasQr: Boolean(connectData?.base64 || connectData?.qrcode?.base64),
-        },
-      );
-
-      const qr = connectData?.base64 || connectData?.qrcode?.base64 || null;
-      const state = connectData?.instance?.state || "waiting_qr";
-
-      // If stuck (no QR and not open), destroy and recreate
-      if (state !== "open" && !qr) {
-        console.log(
-          "[init-connection] Instance stuck without QR, destroying and recreating...",
-        );
-        await destroyInstance();
-        return await createFreshInstance();
-      }
-
-      await persistInstance({
-        status: state === "open" ? "connected" : "waiting_qr",
-        qr_code: qr,
-      });
-
-      return json({
-        status: state === "open" ? "connected" : "waiting_qr",
-        qrcode: qr,
-      });
+      return await connectExistingInstance();
     }
 
     // ─── RESTART CONNECTION ───
@@ -880,63 +902,31 @@ Deno.serve(async (req) => {
 
     // ─── REFRESH QR (re-fetch a new QR for an existing waiting instance) ───
     if (action === "refresh-qr") {
-      try {
-        const connectRes = await fetch(
-          `${evoUrl}/instance/connect/${instanceName}`,
-          { headers: evoHeaders },
-        );
-        if (!connectRes.ok) {
-          // instance probably gone — recreate
-          return await createFreshInstance();
-        }
-        const connectData = await connectRes.json();
-        const qr = connectData?.base64 || connectData?.qrcode?.base64 || null;
-        const state = connectData?.instance?.state || "waiting_qr";
-
-        if (state !== "open" && !qr) {
-          await destroyInstance();
-          return await createFreshInstance();
-        }
-
-        await persistInstance({
-          status: state === "open" ? "connected" : "waiting_qr",
-          qr_code: qr,
-        });
-
-        return json({
-          status: state === "open" ? "connected" : "waiting_qr",
-          qrcode: qr,
-        });
-      } catch (err) {
-        console.error("[refresh-qr] error:", err);
-        return json({ error: "Failed to refresh QR" }, 502);
+      const probe = await probeConnection();
+      if (probe.kind === "provider_error") return connectionErrorResponse(probe);
+      if (probe.kind === "missing") {
+        return json({ status: "disconnected", code: "whatsapp_instance_missing" }, 409);
       }
+      if (probe.status === "connected") {
+        await persistInstance({ status: "connected", qr_code: null });
+        return json({ status: "connected", qrcode: null });
+      }
+      return await connectExistingInstance();
     }
 
     // ─── CHECK STATUS ───
     if (action === "check-status") {
-      const stateRes = await fetch(
-        `${evoUrl}/instance/connectionState/${instanceName}`,
-        {
-          headers: evoHeaders,
-        },
-      );
-
-      if (!stateRes.ok) {
-        const rawBody = await stateRes.text().catch(() => "");
-        const issue = stateRes.status === 404
-          ? "whatsapp_instance_missing" as const
-          : providerIssueFromResponse(stateRes.status, rawBody);
+      const probe = await probeConnection();
+      if (probe.kind === "provider_error") return connectionErrorResponse(probe);
+      if (probe.kind === "missing") {
         await persistInstance({
           status: "disconnected",
           phone_number: null,
           qr_code: null,
         });
-        return json({ status: "disconnected", code: issue });
+        return json({ status: "disconnected", code: "whatsapp_instance_missing" });
       }
-
-      const stateData = await stateRes.json();
-      const mappedStatus = providerConnectionState(stateData);
+      const mappedStatus = probe.status;
 
       let connectedPhone: string | null = null;
       if (mappedStatus === "connected") {
@@ -945,7 +935,7 @@ Deno.serve(async (req) => {
             `${evoUrl}/instance/fetchInstances?instanceName=${
               encodeURIComponent(instanceName)
             }`,
-            { headers: evoHeaders },
+            { headers: evoHeaders, signal: AbortSignal.timeout(8_000) },
           );
           if (detailsRes.ok) {
             const detailsData = await detailsRes.json();
@@ -956,15 +946,17 @@ Deno.serve(async (req) => {
               details?.owner || null;
             connectedPhone = owner ? String(owner).replace(/\D/g, "") : null;
           }
-        } catch (error) {
-          console.warn("[check-status] Failed to load connected phone:", error);
+        } catch {
+          console.warn("[check-status] Failed to load connected phone");
         }
       }
 
       await persistInstance({
         status: mappedStatus,
-        phone_number: connectedPhone,
-        ...(mappedStatus === "connected" ? { qr_code: null } : {}),
+        ...(mappedStatus === "connected"
+          ? (connectedPhone ? { phone_number: connectedPhone } : {})
+          : { phone_number: null }),
+        ...(mappedStatus === "connected" || mappedStatus === "disconnected" ? { qr_code: null } : {}),
       });
 
       let deliveryWebhookConfigured: boolean | null = null;
@@ -1057,7 +1049,7 @@ Deno.serve(async (req) => {
     if (action === "send-message") {
       const {
         remoteJid,
-        content,
+        content: rawContent,
         chatId,
         quotedMessageDbId,
         quotedMessageId,
@@ -1067,9 +1059,12 @@ Deno.serve(async (req) => {
         studentId,
         contactName,
       } = body;
-      if (!remoteJid || !String(content).trim()) {
+      if (!remoteJid || !String(rawContent || "").trim()) {
         return json({ error: "remoteJid and content required" }, 400);
       }
+      const content = signatureName
+        ? formatSignedWhatsAppMessage(String(rawContent), signatureName)
+        : rawContent;
 
       const liveInstance = await verifyLiveOutboundInstance();
       if (!liveInstance.ok) {
@@ -1086,6 +1081,13 @@ Deno.serve(async (req) => {
       }
       const effectiveRemoteJid = verifiedRecipient.remoteJid;
 
+      if (dashboardFeedback && (
+        dashboardFeedback.origin.chat_id !== chatId || dashboardFeedback.origin.student_id !== studentId
+        || dashboardFeedback.origin.instance_id !== instanceRow?.id
+        || dashboardFeedback.origin.remote_jid !== effectiveRemoteJid
+        || dashboardFeedback.origin.message_id !== quotedMessageDbId
+      )) throw new HttpError(409, "A conversa ou a citação original do feedback mudou.");
+
       const sendBody: Record<string, unknown> = {
         number: evolutionTextRecipient(effectiveRemoteJid),
         text: content,
@@ -1101,7 +1103,15 @@ Deno.serve(async (req) => {
         ? quotedMessageType
         : null;
 
-      if (quotedMessageDbId && chatId) {
+      if (dashboardFeedback) {
+        // Recheck the exact provider message after preflight, including sender and direction.
+        const message = await readVerifiedFeedbackMessage(adminClient, dashboardFeedback.origin);
+        quotedDbId = message.id;
+        quotedExternalId = message.message_id_external;
+        quotedPreview = truncatePreview(message.content) || (message.media_type ? "Mídia" : "Mensagem");
+        quotedSource = "incoming";
+        quotedType = message.type;
+      } else if (quotedMessageDbId && chatId) {
         const { data: quotedRow, error: quotedError } = await adminClient
           .from("whatsapp_messages")
           .select(
@@ -1130,8 +1140,7 @@ Deno.serve(async (req) => {
       }
 
       if (quotedExternalId) {
-        const quoteFromMe = quotedSource === "outgoing" ||
-          quotedFromMe === true;
+        const quoteFromMe = dashboardFeedback ? false : quotedSource === "outgoing" || quotedFromMe === true;
         const quotedMessage = buildQuotedMessage(quotedPreview, quotedType);
         const quoteKey = {
           remoteJid: effectiveRemoteJid,
@@ -1150,6 +1159,24 @@ Deno.serve(async (req) => {
           participant: quoteFromMe ? undefined : effectiveRemoteJid,
           quotedMessage,
         };
+      }
+
+      let loginSendClaim: {snapshot:Awaited<ReturnType<typeof loadStudentLoginSnapshot>>;state:Awaited<ReturnType<typeof verifyStudentLoginToken>>}|null=null;
+      if (body.loginAccess != null) {
+        if (!body.loginAccess || typeof body.loginAccess !== "object" ||
+            !studentId || body.loginAccess.studentId !== studentId) {
+          throw new LoginPreflightError("student_login_preflight_required",400);
+        }
+        const current = await loadStudentLoginSnapshot(adminClient, {
+          companyId: resolvedCompanyId, studentId, chatId:chatId??null, remoteJid: effectiveRemoteJid,
+        });
+        const sendState = await verifyStudentLoginToken(body.loginAccess.preflightToken, current, userId,
+          Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "", "send");
+        if (current.chat && current.chat.instance_id !== instanceRow?.id) {
+          throw new LoginPreflightError("student_login_preflight_stale");
+        }
+        await claimStudentLoginGeneration(adminClient,current,sendState);
+        loginSendClaim={snapshot:current,state:sendState};
       }
 
       const sendRes = await fetch(
@@ -1181,6 +1208,10 @@ Deno.serve(async (req) => {
 
       const sendData = await sendRes.json();
       const externalMessageId = extractExternalMessageId(sendData);
+      if(loginSendClaim) {
+        if(!externalMessageId) throw new LoginPreflightError("student_login_send_uncertain",503);
+        await completeStudentLoginClaim(adminClient,loginSendClaim.snapshot,loginSendClaim.state);
+      }
       let persistenceWarning = false;
 
       let persistedChatId = chatId || null;
@@ -1252,14 +1283,14 @@ Deno.serve(async (req) => {
           }).select("*").maybeSingle();
         if (messageInsertError) {
           if (messageInsertError.code === "23505" && externalMessageId) {
-            const { data: racedRow } = await adminClient.from(
-              "whatsapp_messages",
-            )
-              .select("*")
-              .eq("chat_id", persistedChatId)
-              .eq("message_id_external", externalMessageId)
-              .maybeSingle();
+            const { data: attributed, error: attributionError } = await attributeManualWhatsAppEcho(
+              adminClient, resolvedCompanyId, persistedChatId, externalMessageId, userId,
+            );
+            const racedRow = attributed ?? (await adminClient.from("whatsapp_messages").select("*")
+              .eq("company_id", resolvedCompanyId).eq("chat_id", persistedChatId)
+              .eq("message_id_external", externalMessageId).eq("is_from_me", true).maybeSingle()).data;
             if (racedRow) insertedMessage = racedRow;
+            if (attributionError || !racedRow) persistenceWarning = true;
           } else {
             persistenceWarning = true;
             console.error(
@@ -1297,12 +1328,95 @@ Deno.serve(async (req) => {
       });
     }
 
+    // Explicit human action: authenticated tenant/chat checks above apply to the whole occurrence.
+    if (action === "send-message-sequence") {
+      if (typeof body.remoteJid !== 'string' || !/^[1-9]\d{7,14}@s\.whatsapp\.net$/.test(body.remoteJid) || typeof body.requestId !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(body.requestId)) {
+        return json({ error: 'Valid remoteJid and stable requestId required', code: 'sequence_request_invalid' }, 400);
+      }
+      let parts: MessagePart[];
+      try {
+        // Manual drafts are already rendered. The shared validator still enforces shape, count and private refs.
+        parts = validateRenderedMessageParts(body.parts);
+      } catch { return json({ error: 'Invalid message sequence', code: 'sequence_parts_invalid' }, 400); }
+      if (signatureName) parts = parts.map(part => ({ ...part, text: formatSignedWhatsAppMessage(part.text, signatureName!) }));
+      const assertManualAccess = async () => {
+        const master = await adminClient.rpc('has_role', { _user_id: userId, _role: 'master' });
+        if (master.error) throw new Error('sequence_access_revoked');
+        if (master.data !== true) {
+          const member = await adminClient.rpc('is_company_staff', { _user_id: userId, _company_id: resolvedCompanyId });
+          if (member.error || member.data !== true) throw new Error('sequence_access_revoked');
+        }
+      };
+      // A new contact must acquire its durable, tenant/instance-scoped chat before snapshotting.
+      // Unique(instance_id,remote_jid) arbitrates simultaneous creation; never relink an existing chat.
+      if (!boundChat) {
+        try {
+          await assertManualAccess();
+          const live = await verifyLiveOutboundInstance();
+          if (!live.ok) throw new Error('sequence_instance_unavailable');
+          const recipient = await verifyOutboundRecipient(body.remoteJid, body.studentId);
+          if (!recipient.ok) return json(verifiedRecipientError(recipient.code), 409);
+          const columns = 'id,remote_jid,student_id,contact_name,instance_id';
+          const findChat = () => adminClient.from('whatsapp_chats').select(columns)
+            .eq('company_id', resolvedCompanyId).eq('instance_id', instanceRow!.id)
+            .in('remote_jid', directWhatsAppJidVariants(recipient.remoteJid)).maybeSingle();
+          let resolved = await findChat();
+          if (resolved.error) throw new Error('sequence_chat_unavailable');
+          if (!resolved.data) {
+            resolved = await adminClient.from('whatsapp_chats').insert({
+              company_id: resolvedCompanyId, instance_id: instanceRow!.id,
+              remote_jid: recipient.remoteJid, student_id: recipient.studentId,
+              contact_name: typeof body.contactName === 'string' ? body.contactName.slice(0, 200) : null,
+              unread_count: 0,
+            }).select(columns).single();
+            if (resolved.error?.code === '23505') resolved = await findChat();
+          }
+          if (resolved.error || !resolved.data?.id) throw new Error('sequence_chat_unavailable');
+          boundChat = resolved.data;
+        } catch {
+          return json({ success: false, sequenceComplete: false, code: 'sequence_not_completed',
+            error: 'Conversa não disponível; preserve o requestId para retomar.', chatId: boundChat?.id || null,
+          }, 422);
+        }
+      }
+      if (!boundChat) return json({ success: false, sequenceComplete: false, code: 'sequence_not_completed' }, 422);
+      const expectedStudent = boundChat.student_id || null;
+      // Pin the validated provider route after resolving a new or equivalent BR conversation.
+      // Subsequent checks remain exact against that route, so a real recipient change still fails.
+      const verifiedSequenceRecipient = await verifyOutboundRecipient(body.remoteJid, body.studentId);
+      if (!verifiedSequenceRecipient.ok) return json({ success: false, sequenceComplete: false, code: 'sequence_not_completed', chatId: boundChat.id, error: 'Destinatário da conversa não confirmado; revise o contato antes de retomar.' }, 422);
+      const sequenceRemoteJid = verifiedSequenceRecipient.remoteJid;
+      const beforeSend = async () => {
+        await assertManualAccess();
+        const chat = await adminClient.from('whatsapp_chats').select('remote_jid,student_id,instance_id').eq('id', boundChat!.id).eq('company_id', resolvedCompanyId).maybeSingle();
+        if (chat.error || !chat.data || chat.data.remote_jid !== sequenceRemoteJid || (chat.data.student_id || null) !== expectedStudent || chat.data.instance_id !== instanceRow?.id) throw new Error('sequence_recipient_changed');
+        const live = await verifyLiveOutboundInstance();
+        if (!live.ok) throw new Error('sequence_instance_unavailable');
+        const recipient = await verifyOutboundRecipient(sequenceRemoteJid, body.studentId);
+        if (!recipient.ok || recipient.remoteJid !== sequenceRemoteJid) throw new Error('sequence_recipient_changed');
+      };
+      try {
+        await beforeSend();
+        await dispatchMessageSequence({
+          admin: adminClient, companyId: resolvedCompanyId, chatId: boundChat.id,
+          occurrence: `manual:${boundChat.id}:${body.requestId}`, parts, recipient: sequenceRemoteJid,
+          instanceName, evoUrl, evoKey, beforeSend, metadata: { actorId: userId, signMessages: body.signMessages === true },
+        });
+        return json({ success: true, sequenceComplete: true, requestId: body.requestId, chatId: boundChat.id });
+      } catch (error) {
+        const ambiguous = error instanceof Error && error.message === 'dispatch_uncertain';
+        return json({ success: false, sequenceComplete: false, chatId: boundChat.id, code: ambiguous ? 'dispatch_uncertain' : 'sequence_not_completed',
+          error: ambiguous ? 'Resultado de envio incerto. Revise antes de reenviar.' : 'Sequência não concluída; preserve o requestId para retomar.',
+        }, ambiguous ? 409 : 422);
+      }
+    }
+
     // ─── SEND MEDIA ───
     if (action === "send-media") {
       const {
         remoteJid,
         mediaUrl: clientMediaUrl,
-        caption,
+        caption: rawCaption,
         chatId,
         studentId,
         fileName,
@@ -1310,6 +1424,9 @@ Deno.serve(async (req) => {
         mimeType: claimedMimeType,
       } = body;
       if (!remoteJid) return json({ error: "remoteJid required" }, 400);
+      const caption = signatureName
+        ? formatSignedWhatsAppMessage(String(rawCaption || ""), signatureName)
+        : rawCaption;
 
       const liveInstance = await verifyLiveOutboundInstance();
       if (!liveInstance.ok) {
@@ -1363,6 +1480,30 @@ Deno.serve(async (req) => {
         );
       }
 
+      let templateAttachmentPaths: string[] = [];
+      const templateId = typeof body.templateId === "string" ? body.templateId : null;
+      if (mediaSource === "template-upload") {
+        if (!templateId || !boundChat?.id) {
+          return json(outboundMediaError("whatsapp_media_invalid_reference"), 400);
+        }
+        const { data: template, error: templateError } = await adminClient
+          .from("message_templates")
+          .select("attachments")
+          .eq("id", templateId)
+          .eq("company_id", resolvedCompanyId)
+          .maybeSingle();
+        if (templateError || !template) {
+          return json(outboundMediaError("whatsapp_media_scope_mismatch"), 403);
+        }
+        templateAttachmentPaths = Array.isArray(template.attachments)
+          ? template.attachments.map((item: { path?: unknown } | null) => item?.path)
+            .filter((path: unknown): path is string => typeof path === "string")
+          : [];
+        if (!templateAttachmentPaths.includes(mediaStoragePath)) {
+          return json(outboundMediaError("whatsapp_media_scope_mismatch"), 403);
+        }
+      }
+
       const separatorIndex = mediaStoragePath.lastIndexOf("/");
       const directory = separatorIndex >= 0
         ? mediaStoragePath.slice(0, separatorIndex)
@@ -1396,6 +1537,8 @@ Deno.serve(async (req) => {
         companyId: resolvedCompanyId,
         chatId: boundChat?.id || null,
         studentId: mediaStudentId,
+        templateId,
+        templateAttachmentPaths,
         claimedMimeType,
         objectMimeType: storedObject?.metadata?.mimetype || null,
         objectSize: Number(storedObject?.metadata?.size || 0),
@@ -1456,6 +1599,15 @@ Deno.serve(async (req) => {
             }),
           });
         }
+      } else if (evoMediaType === "sticker") {
+        sendRes = await fetch(`${evoUrl}/message/sendSticker/${instanceName}`, {
+          method: "POST",
+          headers: evoHeaders,
+          body: JSON.stringify({
+            number: effectiveMediaRecipient,
+            sticker: mediaUrl,
+          }),
+        });
       } else {
         sendRes = await fetch(`${evoUrl}/message/sendMedia/${instanceName}`, {
           method: "POST",
@@ -1497,6 +1649,8 @@ Deno.serve(async (req) => {
       // Determine DB type and media_type
       const dbType = evoMediaType === "image"
         ? "image"
+        : evoMediaType === "sticker"
+        ? "sticker"
         : evoMediaType === "video"
         ? "video"
         : evoMediaType === "audio"
@@ -1511,18 +1665,24 @@ Deno.serve(async (req) => {
         : "application/pdf");
       const defaultContent = evoMediaType === "image"
         ? "📷 Imagem"
+        : evoMediaType === "sticker"
+        ? "Figurinha"
         : evoMediaType === "video"
         ? "🎬 Vídeo"
         : evoMediaType === "audio"
         ? "🎤 Áudio"
         : `📎 ${fileName || "arquivo.pdf"}`;
       let insertedMediaMessage: Record<string, unknown> | null = null;
+      // Only the separate text is evidence of a delivered audio/sticker signature.
+      const storedMediaContent = evoMediaType === "audio" || evoMediaType === "sticker"
+        ? defaultContent
+        : caption || defaultContent;
       if (chatId) {
         const { data: insertedMediaRow, error: messageInsertError } =
           await adminClient.from("whatsapp_messages").insert({
             chat_id: chatId,
             company_id: resolvedCompanyId,
-            content: caption || defaultContent,
+            content: storedMediaContent,
             source: "outgoing",
             type: dbType,
             is_from_me: true,
@@ -1538,14 +1698,14 @@ Deno.serve(async (req) => {
           }).select("*").maybeSingle();
         if (messageInsertError) {
           if (messageInsertError.code === "23505" && externalMessageId) {
-            const { data: racedRow } = await adminClient.from(
-              "whatsapp_messages",
-            )
-              .select("*")
-              .eq("chat_id", chatId)
-              .eq("message_id_external", externalMessageId)
-              .maybeSingle();
+            const { data: attributed, error: attributionError } = await attributeManualWhatsAppEcho(
+              adminClient, resolvedCompanyId, chatId, externalMessageId, userId,
+            );
+            const racedRow = attributed ?? (await adminClient.from("whatsapp_messages").select("*")
+              .eq("company_id", resolvedCompanyId).eq("chat_id", chatId)
+              .eq("message_id_external", externalMessageId).eq("is_from_me", true).maybeSingle()).data;
             if (racedRow) insertedMediaMessage = racedRow;
+            if (attributionError || !racedRow) persistenceWarning = true;
           } else {
             persistenceWarning = true;
             console.error(
@@ -1559,7 +1719,7 @@ Deno.serve(async (req) => {
         const { error: chatUpdateError } = await adminClient.from(
           "whatsapp_chats",
         ).update({
-          last_message: caption || defaultContent,
+          last_message: storedMediaContent,
           last_message_at: new Date().toISOString(),
           unread_count: 0,
           last_sender_id: userId,
@@ -1573,11 +1733,55 @@ Deno.serve(async (req) => {
         }
       }
 
+      // Audio and stickers have no WhatsApp caption. Never turn a failed
+      // accompanying signature into a retry of media already delivered.
+      let signatureWarning = false;
+      let signatureMessage: Record<string, unknown> | null = null;
+      if (signatureName && (evoMediaType === "audio" || evoMediaType === "sticker")) {
+        try {
+          const signatureResponse = await fetch(`${evoUrl}/message/sendText/${instanceName}`, {
+            method: "POST",
+            headers: evoHeaders,
+            body: JSON.stringify({ number: effectiveMediaRecipient, text: caption }),
+          });
+          if (!signatureResponse.ok) {
+            signatureWarning = true;
+          } else if (chatId) {
+            const signatureData = await signatureResponse.json();
+            const signatureReceipt = extractExternalMessageId(signatureData);
+            const { data: signatureRow, error: signatureInsertError } = await adminClient
+              .from("whatsapp_messages").insert({
+                company_id: resolvedCompanyId,
+                chat_id: chatId,
+                content: caption,
+                source: "outgoing",
+                type: "text",
+                is_from_me: true,
+                sender_id: userId,
+                message_id_external: signatureReceipt,
+                origin: "panel_manual",
+                timestamp: new Date().toISOString(),
+              }).select("*").maybeSingle();
+            signatureMessage = signatureRow;
+            if (signatureInsertError?.code === "23505" && signatureReceipt) {
+              const { data: attributed } = await attributeManualWhatsAppEcho(
+                adminClient, resolvedCompanyId, chatId, signatureReceipt, userId,
+              );
+              signatureMessage = attributed;
+              if (!attributed) persistenceWarning = true;
+            } else if (signatureInsertError) persistenceWarning = true;
+          }
+        } catch {
+          signatureWarning = true;
+        }
+      }
       return json({
         success: true,
         messageId: externalMessageId,
         message: insertedMediaMessage,
         persistenceWarning,
+        signatureWarning,
+        signatureMessage,
       });
     }
 
@@ -2249,6 +2453,8 @@ Deno.serve(async (req) => {
 
     return json({ error: "Unknown action" }, 400);
   } catch (err) {
+    if (err instanceof LoginPreflightError) return json(verifiedRecipientError(err.code),err.status);
+    if (err instanceof HttpError) return json({ error: err.message }, err.status);
     console.error("whatsapp-manager error:", err);
     return json({ error: "Internal error", details: String(err) }, 500);
   }

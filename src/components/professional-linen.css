@@ -1,0 +1,395 @@
+.sett-linen,
+body[data-sett-professional-shell] {
+  --linen-glass: hsl(var(--card) / calc(1 - .64 * var(--sett-effect-glass, .5)));
+  --linen-rim: hsl(0 0% 100% / .82);
+  --linen-shadow: 0 10px 30px hsl(var(--foreground) / .10);
+  --linen-glint: inset 0 1px 1px hsl(0 0% 100% / .82), inset 0 -1px 1px hsl(var(--foreground) / .08);
+}
+
+.sett-linen {
+  --sett-panel-base:
+    radial-gradient(ellipse at 0% 0%, hsl(var(--card)) 0%, transparent 60%),
+    radial-gradient(ellipse at 100% 6%, hsl(var(--primary) / .13), transparent 60%);
+  background: var(--sett-panel-base), hsl(var(--paper));
+  background-attachment: fixed;
+}
+
+.dark .sett-linen,
+.dark body[data-sett-professional-shell] {
+  --linen-rim: hsl(0 0% 100% / .16);
+  --linen-glint: inset 0 1px 1px hsl(0 0% 100% / .16);
+}
+
+.sett-linen :is(.sett-panel-header, .sett-linen-sidebar > [data-sidebar="sidebar"], .sett-linen-drawer, .sett-linen-dock) {
+  border: 1px solid var(--linen-rim);
+  border-radius: 1.5rem;
+  background: hsl(var(--card));
+  box-shadow: var(--linen-glint), var(--linen-shadow);
+}
+
+.sett-linen .sett-panel-header {
+  top: .625rem;
+  margin: .625rem .75rem 0;
+}
+
+.sett-linen .sett-linen-sidebar {
+  padding: .875rem .5rem .875rem .75rem;
+}
+
+.sett-linen .sett-linen-sidebar > [data-sidebar="sidebar"] {
+  overflow: hidden;
+}
+
+.sett-linen .sett-linen-drawer {
+  --linen-glass: hsl(var(--card) / calc(1 - .16 * var(--sett-effect-glass, .5)));
+  inset: .75rem auto .75rem .75rem;
+  width: min(18rem, calc(100vw - 1.5rem));
+  height: auto;
+  overflow: hidden;
+  padding: 0;
+}
+
+.sett-linen .sett-sidebar-brand {
+  min-height: 4rem;
+  padding: .625rem .75rem;
+}
+
+.sett-linen .sett-linen-sidebar-toggle {
+  width: 2rem;
+  height: 2rem;
+  border-radius: .75rem;
+}
+
+.sett-linen .sett-linen-sidebar [data-sidebar="menu-button"],
+.sett-linen .sett-linen-drawer [data-sidebar="menu-button"] {
+  border-radius: .75rem;
+}
+
+.sett-linen .sett-linen-sidebar [data-sidebar="menu-button"] > span[aria-hidden="true"] {
+  border-radius: inherit;
+}
+
+.sett-linen [data-collapsible="icon"] .sett-sidebar-brand {
+  flex-direction: column;
+  padding-inline: .15rem;
+  gap: .125rem;
+}
+
+.sett-linen [data-collapsible="icon"] .sett-sidebar-brand img {
+  height: 2rem;
+  max-width: 2rem;
+  width: 2rem;
+}
+
+.sett-linen [data-collapsible="icon"] [data-sidebar="menu-button"] > svg {
+  margin-right: 0;
+}
+
+.sett-linen [data-collapsible="icon"] :is(.sett-sidebar-label, [data-sidebar="menu-sub"]) {
+  display: none;
+}
+
+.sett-linen .sett-linen-content :is(.bg-card, [role="tablist"]) {
+  border-radius: 1rem;
+}
+
+.sett-linen .sett-linen-content [role="tablist"] {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.sett-linen .sett-linen-content [role="tab"] {
+  flex-shrink: 0;
+}
+
+/* Legacy pages share the shell's gutters. Keep intrinsic form/grid widths
+   inside the content column; tables retain their own horizontal scroller. */
+.sett-linen .sett-linen-content :is(.bg-card, fieldset, .grid > *) {
+  min-width: 0;
+}
+
+.sett-linen .sett-linen-content :is(input, textarea, select, [role="combobox"]) {
+  max-width: 100%;
+}
+
+.sett-linen .sett-linen-content :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]), textarea, select, [role="combobox"]) {
+  border-radius: .75rem;
+}
+
+/* Match Button (including asChild links), without reshaping switches,
+   checkboxes, calendar cells or circular icon controls. */
+.sett-linen .sett-linen-content :is(button, a).inline-flex.rounded-md:not([role="tab"]) {
+  border-radius: .75rem;
+}
+
+.sett-linen .sett-master-page {
+  min-width: 0;
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The CMS still uses a native select; give it the same readable solid
+   surface as the existing Radix trigger, preserving native keyboard UX. */
+.sett-linen .sett-master-page select {
+  min-height: 2.5rem;
+  padding: .5rem .75rem;
+  border: 1px solid hsl(var(--input));
+  background: hsl(var(--background));
+  color: hsl(var(--foreground));
+  font: inherit;
+}
+
+.sett-linen .sett-master-page select:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+/* Radix dialogs and popup menus portal to body. The sidebar drawer has
+   its own portal container and continues to use the shell rules above. */
+body[data-sett-professional-shell] :is([role="dialog"], [role="alertdialog"]):not([data-sidebar]):not(.sett-linen-drawer) {
+  border-radius: 1.25rem;
+  background: hsl(var(--card));
+  color: hsl(var(--foreground));
+}
+
+body[data-sett-professional-shell] :is([role="listbox"], [role="menu"], [data-radix-popper-content-wrapper] > .bg-popover):not([role="dialog"]) {
+  max-width: calc(100vw - 1.5rem);
+  border-radius: 1rem;
+  background: hsl(var(--card));
+  color: hsl(var(--foreground));
+  box-shadow: var(--linen-glint), var(--linen-shadow);
+}
+
+body[data-sett-professional-shell] :is([role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="option"]) {
+  border-radius: .625rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+body[data-sett-professional-shell] :is([role="dialog"], [role="alertdialog"]) :is(button, a).inline-flex.rounded-md {
+  border-radius: .75rem;
+}
+
+body[data-sett-professional-shell] :is([role="dialog"], [role="alertdialog"]) :is(input, textarea, select, [role="combobox"]) {
+  max-width: 100%;
+}
+
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  body[data-sett-professional-shell] :is([role="listbox"], [role="menu"], [data-radix-popper-content-wrapper] > .bg-popover):not([role="dialog"]) {
+    background: var(--linen-glass);
+    -webkit-backdrop-filter: var(--sett-glass-bar-filter, blur(24px) saturate(150%));
+    backdrop-filter: var(--sett-glass-bar-filter, blur(24px) saturate(150%));
+  }
+}
+
+@media (max-width: 639px) {
+  body[data-sett-professional-shell] :is([role="dialog"], [role="alertdialog"]):not([data-sidebar]):not(.sett-linen-drawer):not([data-sett-full-height-sheet]) {
+    max-width: calc(100vw - 1.5rem);
+    max-height: calc(100dvh - 1.5rem);
+    overflow-y: auto;
+    scroll-padding-block: 1rem;
+  }
+
+  /* Grid tablists otherwise squeeze long labels into overlapping columns.
+     Scroll the tabs, never the whole page, and keep every tab reachable. */
+  .sett-linen .sett-linen-content [role="tablist"]:not([aria-orientation="vertical"]) {
+    display: flex;
+    justify-content: flex-start;
+  }
+
+  .sett-linen .sett-linen-content [role="tablist"]:not([aria-orientation="vertical"]) > [role="tab"] {
+    flex: 0 0 auto;
+  }
+
+  .sett-linen .sett-linen-content :is(button, a).inline-flex:is(.h-9, .h-10, .h-11):not([role]):not(.w-9):not(.w-10):not(.w-11) {
+    max-width: 100%;
+    height: auto;
+    min-height: 2.5rem;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .sett-linen .sett-master-page h1 {
+    font-size: clamp(1.5rem, 6vw, 2rem);
+    line-height: 1.2;
+  }
+}
+
+.sett-linen .sett-linen-content button:not([role="tab"]):is(.bg-primary, .bg-background, .bg-secondary),
+body[data-sett-professional-shell] :is([role="dialog"], [role="alertdialog"]) :is(button, a.inline-flex):not([role="tab"]):is(.bg-primary, .bg-background, .bg-secondary) {
+  box-shadow: var(--linen-glint), 0 3px 8px hsl(var(--foreground) / .07);
+}
+
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  .sett-effects:not(.sett-linen) .sett-panel-header {
+    --sett-chrome-tone: var(--paper);
+  }
+
+  .sett-effects:not(.sett-linen) [data-sidebar="sidebar"]:not([data-mobile]) {
+    --sett-chrome-tone: var(--sidebar-background);
+  }
+
+  .sett-effects:not(.sett-linen) :is(.sett-panel-header, [data-sidebar="sidebar"]:not([data-mobile])) {
+    background-color: hsl(var(--sett-chrome-tone) / calc(1 - .48 * var(--sett-effect-glass, .5)));
+    -webkit-backdrop-filter: var(--sett-glass-bar-filter, blur(24px) saturate(150%));
+    backdrop-filter: var(--sett-glass-bar-filter, blur(24px) saturate(150%));
+  }
+
+  .sett-linen :is(.sett-panel-header, .sett-linen-sidebar > [data-sidebar="sidebar"], .sett-linen-drawer, .sett-linen-dock),
+  .sett-linen .sett-linen-content [role="tablist"] {
+    background: var(--linen-glass);
+    -webkit-backdrop-filter: var(--sett-glass-bar-filter, blur(24px) saturate(150%));
+    backdrop-filter: var(--sett-glass-bar-filter, blur(24px) saturate(150%));
+  }
+
+  .sett-linen .sett-linen-content button:not([role="tab"]).bg-primary,
+  body[data-sett-professional-shell] :is([role="dialog"], [role="alertdialog"]) :is(button, a.inline-flex):not([role="tab"]).bg-primary {
+    background-color: hsl(var(--primary) / max(.91, calc(1 - .18 * var(--sett-effect-glass, .5))));
+    -webkit-backdrop-filter: var(--sett-glass-button-filter, blur(9px));
+    backdrop-filter: var(--sett-glass-button-filter, blur(9px));
+  }
+
+  .sett-linen .sett-linen-content button:not([role="tab"]):is(.bg-background, .bg-secondary),
+  body[data-sett-professional-shell] :is([role="dialog"], [role="alertdialog"]) :is(button, a.inline-flex):not([role="tab"]):is(.bg-background, .bg-secondary) {
+    background-color: hsl(var(--card) / max(.72, calc(1 - .56 * var(--sett-effect-glass, .5))));
+    -webkit-backdrop-filter: var(--sett-glass-button-filter, blur(9px));
+    backdrop-filter: var(--sett-glass-button-filter, blur(9px));
+  }
+}
+
+.sett-linen-dock {
+  position: fixed;
+  z-index: 35;
+  inset-inline: .75rem;
+  bottom: calc(var(--sett-install-height, 0px) + max(.75rem, env(safe-area-inset-bottom, 0px)));
+  width: min(30rem, calc(100% - 1.5rem));
+  margin-inline: auto;
+  padding: .3rem;
+  display: flex;
+  align-items: center;
+  gap: .25rem;
+}
+
+.sett-linen-dock > :is(a, button) {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  min-height: 2.75rem;
+  padding: .25rem;
+  gap: .2rem;
+  border-radius: 1.125rem;
+  color: hsl(var(--muted-foreground));
+  font-size: .6875rem;
+  line-height: 1;
+}
+
+.sett-linen-dock > :is(a, button):is(:hover, .sett-dock-active, [aria-expanded="true"]) {
+  color: hsl(var(--foreground));
+  background: hsl(var(--primary) / .13);
+}
+
+.sett-linen-dock > :is(a, button):focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+.sett-linen-dock svg {
+  height: 1.0625rem;
+  width: 1.0625rem;
+}
+
+@media (max-width: 767px) {
+  body:has(.sett-linen-drawer[data-state="open"]) [data-sett-install-prompt] {
+    visibility: hidden;
+  }
+
+  .group\/sidebar-wrapper:has(.sett-linen-dock) {
+    --sett-mobile-dock-height: 3.75rem;
+  }
+
+  .sett-linen .sett-linen-content {
+    padding-bottom: calc(7rem + var(--sett-install-height, 0px) + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* The fixed launcher also appears on routes outside the Linho shell. */
+.sett-chat-launcher {
+  min-height: 2.875rem;
+  border-radius: 1.25rem;
+  border: 1px solid var(--linen-rim, hsl(var(--border)));
+  color: hsl(var(--foreground));
+  background: hsl(var(--card));
+  box-shadow: var(--linen-glint, inset 0 1px 1px hsl(0 0% 100% / .28)),
+    var(--linen-shadow, 0 8px 24px hsl(var(--foreground) / .11));
+  font-size: .875rem;
+  font-weight: 600;
+}
+
+.sett-chat-launcher:hover {
+  background: hsl(var(--accent));
+}
+
+.sett-chat-launcher:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 2px;
+}
+
+.sett-chat-launcher:disabled {
+  opacity: .55;
+}
+
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  .sett-chat-launcher {
+    background: var(--linen-glass, hsl(var(--card) / calc(1 - .4 * var(--sett-effect-glass, .5))));
+    -webkit-backdrop-filter: var(--sett-glass-launcher-filter, blur(20px) saturate(150%));
+    backdrop-filter: var(--sett-glass-launcher-filter, blur(20px) saturate(150%));
+  }
+}
+
+.sett-student-tabs {
+  touch-action: pan-x pan-y;
+}
+
+.sett-linen .sett-linen-content [role="tablist"] {
+  padding: .25rem;
+  border: 1px solid var(--linen-rim);
+  box-shadow: var(--linen-glint), 0 5px 18px hsl(var(--foreground) / .06);
+}
+
+.sett-linen .sett-linen-content [role="tab"] {
+  border-radius: .75rem;
+  border-color: transparent;
+}
+
+.sett-linen .sett-linen-content [role="tab"][data-state="active"] {
+  background: hsl(var(--primary) / .14);
+}
+
+/* Replace the legacy default serif, while explicit appearance layouts keep
+   their own heading typography (notably Editorial and Futurista). */
+:root:where(:not([data-layout]), [data-layout="classico"]) .sett-linen .sett-linen-content :is(h1, h2, h3, h4, h5, h6, .font-display),
+:root:where(:not([data-layout]), [data-layout="classico"]) body[data-sett-professional-shell] :is([role="dialog"], [role="alertdialog"]) :is(h1, h2, h3, h4, h5, h6, .font-display) {
+  font-family: 'Inter', ui-sans-serif, system-ui, sans-serif;
+  letter-spacing: -.025em;
+}
+
+.sett-effects {
+  --sett-texture-ink: hsl(var(--foreground) / calc(.16 * var(--sett-effect-texture, 0)));
+  background-image:
+    repeating-linear-gradient(0deg, var(--sett-texture-ink) 0 1px, transparent 1px 6px),
+    repeating-linear-gradient(90deg, var(--sett-texture-ink) 0 1px, transparent 1px 6px),
+    radial-gradient(ellipse at 64% 0%, hsl(var(--primary) / calc(.44 * var(--sett-effect-ambient, 0))), transparent 58%),
+    var(--sett-panel-base, linear-gradient(transparent, transparent));
+}
+
+.sett-effects :is(.sett-panel-header, .sett-linen-sidebar > [data-sidebar="sidebar"], .sett-linen-drawer, .sett-linen-dock, .sett-chat-launcher, .sett-dashboard-grid .bg-card, .sett-dashboard-card):not(:focus-visible) {
+  outline: 1px solid hsl(var(--primary) / calc(.72 * var(--sett-effect-edge, 0)));
+  outline-offset: -1px;
+}
+
+[data-sett-soft-shadows] :is(.sett-dashboard-grid .bg-card, .sett-dashboard-card) {
+  box-shadow: var(--tw-shadow, 0 0 transparent),
+    0 8px calc(24px * var(--sett-effect-shadow, 0)) hsl(var(--foreground) / calc(.27 * var(--sett-effect-shadow, 0))) !important;
+}
