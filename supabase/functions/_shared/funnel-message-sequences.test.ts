@@ -47,7 +47,7 @@ for(const event of ['payment_link','pre_registration_confirmation','assessment_o
  const f=fixture(event);const fetch=globalThis.fetch;const descriptor=Object.getOwnPropertyDescriptor(Deno.env,'get')!;
  try {
   Object.defineProperty(Deno.env,'get',{configurable:true,value:(key:string)=>key==='EVOLUTION_API_URL'?'https://provider.invalid':'synthetic'});
-  globalThis.fetch=async(input,init)=>{assert(String(input).startsWith('https://provider.invalid/'),'external network forbidden');f.posts.push(JSON.parse(String(init?.body)));return Response.json({key:{id:'receipt'+f.posts.length}});};
+  globalThis.fetch=async(input,init)=>{assert(String(input).startsWith('https://provider.invalid/'),'external network forbidden');if(String(input).includes('/instance/connectionState/'))return Response.json({instance:{state:'open'}});f.posts.push(JSON.parse(String(init?.body)));return Response.json({key:{id:'receipt'+f.posts.length}});};
   f.setFailAt(3);assert((await f.invoke()).sent===false,'pre-second failure must not complete event');
   assert(f.posts.length===1 && f.states()[0]==='acked' && f.states()[1]==='pending','first receipt not retained');
   f.edit();assert((await f.invoke()).sent,'retry failed');assert(f.posts.length===2,'ACK repeated');

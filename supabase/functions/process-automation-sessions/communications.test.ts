@@ -68,11 +68,14 @@ function fixture(nodes: Row[], edges: Row[] = [], settings: Row = {}) {
   const session = { id: 'session', dispatch_lease_token: 'synthetic-lease', flow_id: 'flow-a', chat_id: 'chat', current_node_id: 'message', context: { nome: 'Ana', student_id: 'student', trigger_type: 'weekly_contact', recipient_candidate: jid, recipient_generation: 1 } as Row };
   return { admin, session, updates, inserts, queries };
 }
-async function capture(run: (texts: string[]) => Promise<void>) {
+async function capture(run: (texts: string[]) => Promise<void>, liveState = 'open') {
   const original = globalThis.fetch;
   const texts: string[] = [];
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
     assert(String(url).startsWith('https://provider.invalid/'), 'Unexpected network destination');
+    if (String(url).includes('/instance/connectionState/')) {
+      return new Response(JSON.stringify({ instance: { state: liveState } }), { status: 200 });
+    }
     texts.push(JSON.parse(String(init?.body)).text);
     return new Response(JSON.stringify({ key: { id: 'synthetic-receipt' } }), { status: 200 });
   }) as typeof fetch;
@@ -86,6 +89,15 @@ Deno.test('dispatcher sends edited weekly node rather than the default central c
     assert(await processSession(f.admin, f.session, provider) === 'completed', 'Not complete');
     assert(texts.join() === 'Custom Ana', 'Edited weekly text was ignored');
   });
+});
+Deno.test('dispatcher refuses to send while the provider reconnects even if the cached status says connected', async () => {
+  const f = fixture([{ id: 'message', node_type: 'content', data: { message: 'Custom {{primeiro_nome}}' } }], [], DEFAULT_COMPANY_PRODUCT_SETTINGS);
+  await capture(async texts => {
+    let blocked = '';
+    try { await processSession(f.admin, f.session, provider); } catch (error) { blocked = error instanceof Error ? error.message : String(error); }
+    assert(blocked === 'WhatsApp da empresa não está conectado.', `Expected a clean unavailable error, got "${blocked}"`);
+    assert(texts.length === 0, 'Provider send ran while the session was reconnecting');
+  }, 'connecting');
 });
 Deno.test('dispatcher consumes company event override without leaking another company', async () => {
   const f = fixture([{ id: 'message', node_type: 'content', data: { message: 'Node', use_company_template: 'weekly_contact' } }], [], { messages: { weekly_contact: 'Central {{primeiro_nome}}' } });

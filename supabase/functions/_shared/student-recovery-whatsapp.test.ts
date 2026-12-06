@@ -228,14 +228,24 @@ function baseRows(): FakeRows {
   };
 }
 
-function baseConfig(fetchImpl: typeof fetch) {
+function baseConfig(fetchImpl: typeof fetch, liveState = "open") {
+  // The live connection probe is answered here so each test's fetchImpl only
+  // sees (and counts) the actual provider send.
+  const routed = ((input: string | URL | Request, init?: RequestInit) =>
+    String(input).includes("/instance/connectionState/")
+      ? Promise.resolve(
+        new Response(JSON.stringify({ instance: { state: liveState } }), {
+          status: 200,
+        }),
+      )
+      : fetchImpl(input, init)) as typeof fetch;
   return {
     enabled: true,
     hashSecret: HASH_SECRET,
     redirectTo: "https://www.settapp.com.br/auth/reset-password",
     provider: { url: "https://evolution.example.test", key: "provider-key" },
     now: () => NOW,
-    fetch: fetchImpl,
+    fetch: routed,
   };
 }
 
@@ -294,6 +304,27 @@ Deno.test("student recovery sends only on a unique auth student and trusted What
   assert(
     !ledger.includes("5548991432057"),
     "phone/JID leaked to attempt ledger",
+  );
+});
+
+Deno.test("student recovery does not mint a link while the provider session is reconnecting", async () => {
+  const admin = fakeAdmin(baseRows());
+  let sends = 0;
+  const fetchImpl = (() => {
+    sends += 1;
+    return Promise.resolve(new Response("{}", { status: 201 }));
+  }) as typeof fetch;
+
+  await handleStudentRecoveryWhatsApp(admin, baseConfig(fetchImpl, "connecting"), {
+    email: "student@example.test",
+    requestIp: "203.0.113.15",
+  });
+
+  assert(sends === 0, "provider send ran while the session was reconnecting");
+  assert(admin.generateCalls.length === 0, "recovery link minted for an unavailable instance");
+  assert(
+    admin.attempts.at(-1).result === "whatsapp_instance_unavailable",
+    "unavailable live instance was not recorded",
   );
 });
 

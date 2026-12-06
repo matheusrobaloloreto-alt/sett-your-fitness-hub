@@ -5,6 +5,7 @@ import { eventMessage, eventMessageSequence, messageValues, renderCompanyMessage
 import { delayDecision, enterFlow, evaluateFlowCondition, loadCompanyFlow, validateFlowNode } from "../_shared/automation-flow.ts";
 import { acknowledgeDispatch, assertAcyclicDispatchGraph, authorizeDispatch, prepareDispatch, DispatchUncertain, fencedDispatchUpdate, type DispatchAttempt } from "../_shared/automation-recovery.ts";
 import { requireCompanyFeature } from "../_shared/company-feature-entitlements.ts";
+import { isWhatsAppInstanceLiveConnected } from "../_shared/whatsappLiveInstance.ts";
 import {
   providerErrorDetails,
   sanitizeProviderErrorForLog,
@@ -336,6 +337,10 @@ export async function processIntercycleAnamnesisDeliveries(args: {
       if (instanceResult.error || !instanceResult.data?.instance_name || instanceResult.data.status !== "connected") {
         throw new Error("intercycle_whatsapp_unavailable");
       }
+      // The cached status can lag behind a provider reconnect; confirm live.
+      if (!await isWhatsAppInstanceLiveConnected({ baseUrl: args.provider.url, apiKey: args.provider.key, instanceName: instanceResult.data.instance_name })) {
+        throw new Error("intercycle_whatsapp_unavailable");
+      }
       const token = opaqueToken();
       const tokenHash = await sha256Hex(token);
       const expiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString();
@@ -513,6 +518,10 @@ export async function processSession(admin: any, session: FlowSession, provider:
   if (instanceResult.error) throw instanceResult.error;
   const instance = instanceResult.data;
   if (!instance?.instance_name || instance.status !== "connected") {
+    throw new Error("WhatsApp da empresa não está conectado.");
+  }
+  // The cached status can lag behind a provider reconnect; confirm live.
+  if (!await isWhatsAppInstanceLiveConnected({ baseUrl: provider.url, apiKey: provider.key, instanceName: instance.instance_name })) {
     throw new Error("WhatsApp da empresa não está conectado.");
   }
   const ownedFlow = await admin.from('automation_flows').select('id').eq('id', session.flow_id).eq('company_id', chat.company_id).eq('is_active', true).maybeSingle();

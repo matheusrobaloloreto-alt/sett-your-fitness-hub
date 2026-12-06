@@ -39,6 +39,7 @@ import {
   readWhatsAppConnectionState,
   readWhatsAppCreationEvidence,
 } from "../_shared/whatsappConnectionProbe.ts";
+import { isWhatsAppInstanceLiveConnected } from "../_shared/whatsappLiveInstance.ts";
 import {
   isTransientWhatsAppEditCommitError,
   messageEditEligibility,
@@ -412,6 +413,10 @@ Deno.serve(async (req) => {
       if (error || !instance?.instance_name || !evoUrl || !evoKey) {
         throw new HttpError(409, "A instância original do WhatsApp está indisponível.");
       }
+      // The cached status can lag behind a provider reconnect; confirm live.
+      if (!await isWhatsAppInstanceLiveConnected({ baseUrl: evoUrl, apiKey: evoKey, instanceName: instance.instance_name })) {
+        throw new HttpError(409, "A instância original do WhatsApp está indisponível.");
+      }
       return json(await acknowledgeDashboardFeedback({
         db: adminClient, binding: dashboardFeedback, userId, feedbackId: body.dashboardFeedbackId,
         providerUrl: `${evoUrl}/message/sendReaction/${encodeURIComponent(instance.instance_name)}`, headers: evoHeaders,
@@ -561,9 +566,12 @@ Deno.serve(async (req) => {
       .select("id, instance_name, status, phone_number")
       .eq("company_id", resolvedCompanyId);
     if (outboundActions.has(action)) {
-      instanceQuery = instanceQuery.eq("status", "connected");
       if (boundChat?.instance_id) {
+        // Cached connection events can lag behind the provider. Resolve only the
+        // exact tenant-owned instance here; each send verifies it live below.
         instanceQuery = instanceQuery.eq("id", boundChat.instance_id);
+      } else {
+        instanceQuery = instanceQuery.eq("status", "connected");
       }
     } else {
       instanceQuery = instanceQuery.limit(1);
@@ -651,6 +659,20 @@ Deno.serve(async (req) => {
           ok: false as const,
           issue: "whatsapp_instance_not_connected" as WhatsAppProviderIssue,
         };
+      }
+      if (instanceRow && instanceRow.status !== "connected") {
+        // Best-effort self-heal of a stale cached status. The provider already
+        // confirmed the session, so a failed write must not block the send, and
+        // later sequence parts in this request must not rewrite it.
+        try {
+          await persistInstance({ status: "connected", qr_code: null });
+          instanceRow.status = "connected";
+        } catch (error) {
+          console.warn(
+            "[whatsapp-manager] live status self-heal failed:",
+            error instanceof Error ? error.message : String(error),
+          );
+        }
       }
       return { ok: true as const };
     };

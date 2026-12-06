@@ -3,6 +3,7 @@ import { normalizeWhatsAppPhoneKey } from "./whatsappIdentity.ts";
 import { DEFAULT_COMPANY_PRODUCT_SETTINGS, readCompanyProductSettings, type WhatsAppEvent } from "./company-product-settings.ts";
 import { eventMessage, eventMessageSequence, messageValues } from "./communication-policy.ts";
 import { requireCompanyFeature, type FeatureEntitlementClient } from "./company-feature-entitlements.ts";
+import { isWhatsAppInstanceLiveConnected } from "./whatsappLiveInstance.ts";
 
 type SupabaseAdmin = {
   from: (table: string) => any;
@@ -212,6 +213,10 @@ export async function sendFunnelWhatsAppMessage(args: {
     const evoUrl = readEdgeEnv("EVOLUTION_API_URL");
     const evoKey = readEdgeEnv("EVOLUTION_API_KEY");
     if (!evoUrl || !evoKey) throw new Error("Evolution API não configurada.");
+    // The cached status can lag behind a provider reconnect; confirm live.
+    if (!await isWhatsAppInstanceLiveConnected({ baseUrl: evoUrl, apiKey: evoKey, instanceName: instance.instance_name })) {
+      throw new Error("WhatsApp da empresa não está conectado.");
+    }
 
     let chatResult = await args.admin.from("whatsapp_chats")
       .select("id, student_id")
@@ -392,6 +397,10 @@ export async function sendPreRegistrationConfirmation(args: {
     const evoUrl = readEdgeEnv("EVOLUTION_API_URL");
     const evoKey = readEdgeEnv("EVOLUTION_API_KEY");
     if (!evoUrl || !evoKey) throw new Error("Evolution API não configurada.");
+    // The cached status can lag behind a provider reconnect; confirm live.
+    if (!await isWhatsAppInstanceLiveConnected({ baseUrl: evoUrl, apiKey: evoKey, instanceName: instance.instance_name })) {
+      throw new Error("WhatsApp da empresa não está conectado.");
+    }
     await requireCompanyFeature(args.admin as unknown as FeatureEntitlementClient, args.companyId, "hasWhatsApp");
     const handledSequence = await dispatchConfiguredMessageSequence({
       admin: args.admin, companyId: args.companyId, chatId: chatResult.data.id,
