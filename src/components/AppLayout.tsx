@@ -117,7 +117,7 @@ function AppLayoutContent() {
                   isWorkoutBuilder={isWorkoutBuilder} />
               </Suspense>
             </ErrorBoundary>
-            <div className={`min-w-0 flex-1 ${noPadding ? "" : "p-3 pb-24 sm:p-6 sm:pb-24 md:p-8"} ${linen ? "sett-linen-content" : ""}`}>
+            <div className={`min-w-0 flex-1 ${noPadding ? "" : "p-3 pb-24 sm:p-6 sm:pb-24 md:p-8 md:pb-28"} ${linen ? "sett-linen-content" : ""}`}>
               {isProfessional && isDashboard && !noPadding && (
                 <PlatformAdSlot audience="professional" placement="dashboard_banner" companyId={effectiveCompanyId} className="mb-6" />
               )}
