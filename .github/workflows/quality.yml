@@ -156,3 +156,26 @@ jobs:
             echo "Canonical production backend reference missing from dist."
             exit 1
           fi
+
+  # `verify` é o check obrigatório do ruleset "Protect main - SETT".
+  # Agrega os três gates e falha se qualquer um falhar, for cancelado ou pulado.
+  verify:
+    name: verify
+    if: ${{ always() }}
+    needs: [static-gates, tests, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every quality gate
+        shell: bash
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -euo pipefail
+          echo "Gate results: ${RESULTS}"
+          for result in ${RESULTS}; do
+            if [[ "${result}" != "success" ]]; then
+              echo "A required quality gate did not succeed (${result})."
+              exit 1
+            fi
+          done
