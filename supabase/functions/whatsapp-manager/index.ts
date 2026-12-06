@@ -561,9 +561,12 @@ Deno.serve(async (req) => {
       .select("id, instance_name, status, phone_number")
       .eq("company_id", resolvedCompanyId);
     if (outboundActions.has(action)) {
-      instanceQuery = instanceQuery.eq("status", "connected");
       if (boundChat?.instance_id) {
+        // Cached connection events can lag behind the provider. Resolve only the
+        // exact tenant-owned instance here; each send verifies it live below.
         instanceQuery = instanceQuery.eq("id", boundChat.instance_id);
+      } else {
+        instanceQuery = instanceQuery.eq("status", "connected");
       }
     } else {
       instanceQuery = instanceQuery.limit(1);
@@ -651,6 +654,9 @@ Deno.serve(async (req) => {
           ok: false as const,
           issue: "whatsapp_instance_not_connected" as WhatsAppProviderIssue,
         };
+      }
+      if (instanceRow?.status !== "connected") {
+        await persistInstance({ status: "connected", qr_code: null });
       }
       return { ok: true as const };
     };

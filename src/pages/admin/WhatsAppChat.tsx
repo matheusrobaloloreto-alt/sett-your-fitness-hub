@@ -1557,11 +1557,6 @@ export default function WhatsAppChat({
         quoted_message_preview: reply ? getMessagePreview(reply) : null,
         quoted_message_source: reply?.source || null,
       }]);
-      setChats((prev) => prev.map((item) => (
-        item.id === selectedChatId
-          ? { ...item, lastMessage: content, last_message_at: new Date().toISOString(), unread_count: 0, last_sender_id: user?.id || null }
-          : item
-      )));
     }
     setNewMessage("");
     setReplyingTo(null);
@@ -1615,6 +1610,15 @@ export default function WhatsAppChat({
         throw new Error(payload?.error || (protectedDraft ? "O envio do acesso não foi confirmado. Confira o histórico e gere um novo acesso explicitamente antes de tentar novamente." : "Erro ao enviar"));
       }
       if (protectedDraft && loginDraftRef.current === protectedDraft) invalidateLoginDraft();
+      if (chat && payload?.success === true && payload?.messageId && hasSendAccess()) {
+        // Keep any preview refreshed by realtime while the provider ACK was pending.
+        setChats((prev) => prev.map((item) => (
+          item.id === chat.id && item.company_id === chat.company_id
+            && item.last_message_at === chat.last_message_at && item.lastMessage === chat.lastMessage
+            ? { ...item, lastMessage: content, last_message_at: payload.message?.timestamp || payload.message?.created_at || new Date().toISOString(), unread_count: 0, last_sender_id: user?.id || null }
+            : item
+        )));
+      }
       if (payload?.message && selectedChatId) {
         setMessages((prev) => {
           const hydrated = prev.map((msg) => (msg.id === tempId ? payload.message as Message : msg));

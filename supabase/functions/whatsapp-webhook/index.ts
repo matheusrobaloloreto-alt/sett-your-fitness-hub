@@ -1547,11 +1547,15 @@ if (import.meta.main) Deno.serve(async (req) => {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
+      // Only "open" and "close" are authoritative. "connecting" is emitted on
+      // transient reconnects (and can arrive after "open"); mapping it to
+      // "waiting_qr" left linked numbers shown as disconnected and blocked
+      // sends. QR requirements are persisted by whatsapp-manager's connect flow.
       const mappedStatus = state === "open"
         ? "connected"
         : state === "close"
         ? "disconnected"
-        : "waiting_qr";
+        : null;
 
       const connectedPhone = state === "open"
         ? (body.data?.wuid || body.data?.owner || body.sender ||
@@ -1560,9 +1564,9 @@ if (import.meta.main) Deno.serve(async (req) => {
 
       const patch: Record<string, unknown> = {
         instance_name: instanceName,
-        status: mappedStatus,
         updated_at: new Date().toISOString(),
       };
+      if (mappedStatus) patch.status = mappedStatus;
       if (state === "open") {
         patch.qr_code = null;
         if (connectedPhone) {
