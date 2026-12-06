@@ -4,6 +4,7 @@ import {
 } from "./whatsappIdentity.ts";
 import { providerErrorDetails } from "./provider-error-redaction.ts";
 import { providerIssueFromResponse } from "./whatsappProviderState.ts";
+import { isWhatsAppInstanceLiveConnected } from "./whatsappLiveInstance.ts";
 
 export const RECOVERY_NEUTRAL_RESPONSE = {
   ok: true,
@@ -469,6 +470,23 @@ export async function handleStudentRecoveryWhatsApp(
     if (!recipientResolution.ok) {
       await finalizeAttempt(admin, attemptId, {
         result: recipientResolution.result,
+      });
+      return neutral();
+    }
+
+    // The cached status can lag behind a provider reconnect; confirm live
+    // before minting a single-use link that could never be delivered.
+    if (
+      config.provider?.url && config.provider?.key &&
+      !await isWhatsAppInstanceLiveConnected({
+        baseUrl: config.provider.url,
+        apiKey: config.provider.key,
+        instanceName: recipientResolution.recipient.instanceName,
+        fetcher: config.fetch,
+      })
+    ) {
+      await finalizeAttempt(admin, attemptId, {
+        result: "whatsapp_instance_unavailable",
       });
       return neutral();
     }

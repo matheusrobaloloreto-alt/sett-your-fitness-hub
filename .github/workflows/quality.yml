@@ -120,6 +120,8 @@ jobs:
         run: npm run test:whatsapp-regressions
       - name: Weekly consent dispatcher Deno gate
         run: npx -y deno@2.9.4 test --allow-env --allow-net=provider.invalid supabase/functions/process-automation-sessions/index.test.ts
+      - name: WhatsApp live-instance Deno gate
+        run: npx -y deno@2.9.4 test --allow-env --allow-read --allow-net=provider.invalid supabase/functions/_shared/whatsappLiveInstance.test.ts supabase/functions/_shared/student-recovery-whatsapp.test.ts supabase/functions/_shared/funnel-message-sequences.test.ts supabase/functions/process-automation-sessions/communications.test.ts supabase/functions/process-automation-sessions/intercycle-sequence.test.ts
       - name: Application regression suite
         env:
           VITE_SUPABASE_URL: https://example.supabase.co

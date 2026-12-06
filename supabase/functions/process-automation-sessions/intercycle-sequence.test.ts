@@ -28,7 +28,7 @@ Deno.test('intercycle partial resume freezes original invitation hash/link and c
   };return q;
  }};
  const original=globalThis.fetch;
- globalThis.fetch=async(input,init)=>{assert(String(input).startsWith('https://provider.invalid/'),'external calls forbidden');posts.push(JSON.parse(String(init?.body)));return Response.json({key:{id:'receipt'+posts.length}});};
+ globalThis.fetch=async(input,init)=>{assert(String(input).startsWith('https://provider.invalid/'),'external calls forbidden');if(String(input).includes('/instance/connectionState/'))return Response.json({instance:{state:'open'}});posts.push(JSON.parse(String(init?.body)));return Response.json({key:{id:'receipt'+posts.length}});};
  try {
   const args={admin,provider:{url:'https://provider.invalid',key:'synthetic'}};
   const first=await processIntercycleAnamnesisDeliveries(args);assert(first.failed===1 && first.sent===0);assert(posts.length===1 && states[0]==='acked' && states[1]==='pending');

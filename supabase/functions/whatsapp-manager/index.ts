@@ -39,6 +39,7 @@ import {
   readWhatsAppConnectionState,
   readWhatsAppCreationEvidence,
 } from "../_shared/whatsappConnectionProbe.ts";
+import { isWhatsAppInstanceLiveConnected } from "../_shared/whatsappLiveInstance.ts";
 import {
   isTransientWhatsAppEditCommitError,
   messageEditEligibility,
@@ -410,6 +411,10 @@ Deno.serve(async (req) => {
         .select("instance_name").eq("company_id", resolvedCompanyId).eq("id", origin.instance_id)
         .eq("status", "connected").maybeSingle();
       if (error || !instance?.instance_name || !evoUrl || !evoKey) {
+        throw new HttpError(409, "A instância original do WhatsApp está indisponível.");
+      }
+      // The cached status can lag behind a provider reconnect; confirm live.
+      if (!await isWhatsAppInstanceLiveConnected({ baseUrl: evoUrl, apiKey: evoKey, instanceName: instance.instance_name })) {
         throw new HttpError(409, "A instância original do WhatsApp está indisponível.");
       }
       return json(await acknowledgeDashboardFeedback({

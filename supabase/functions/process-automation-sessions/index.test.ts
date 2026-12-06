@@ -9,6 +9,15 @@ const directJid = (area: string, digit: string) => `${directDigits(area, digit)}
 const formattedMobile = (area: string, digit: string) => `+55 (${area}) 9${digit.repeat(4)}-${digit.repeat(4)}`;
 const verifiedJid = directJid("48", "7");
 
+// Automatic sends confirm the provider session live (a read-only GET) before
+// dispatching; answer it as open so each test's mock only sees actual sends.
+function answeringLiveProbe(send: typeof fetch): typeof fetch {
+  return ((input: string | URL | Request, init?: RequestInit) =>
+    String(input).includes("/instance/connectionState/")
+      ? Promise.resolve(new Response(JSON.stringify({ instance: { state: "open" } }), { status: 200 }))
+      : send(input, init)) as typeof fetch;
+}
+
 function withCompanySettings<T extends { from: (table: string) => unknown; rpc: (...args: any[]) => unknown }>(admin: T) {
   return { ...admin, rpc(name: string, ...args: any[]) {
     if (name === 'service_company_feature_allowed') return Promise.resolve({ data: true, error: null });
@@ -91,10 +100,10 @@ Deno.test("weekly automation blocks a phone-mismatched chat before provider fetc
 
   const originalFetch = globalThis.fetch;
   let providerFetches = 0;
-  globalThis.fetch = (() => {
+  globalThis.fetch = answeringLiveProbe((() => {
     providerFetches += 1;
     throw new Error("provider fetch must not run");
-  }) as typeof fetch;
+  }) as typeof fetch);
 
   try {
     let blocked = false;
@@ -219,8 +228,8 @@ Deno.test("weekly automation provider errors do not expose raw provider bodies",
   const unsafeProviderBody =
     `phone ${verifiedJid} token=raw-token secret=provider-secret`;
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (() =>
-    Promise.resolve(new Response(unsafeProviderBody, { status: 502 }))) as typeof fetch;
+  globalThis.fetch = answeringLiveProbe((() =>
+    Promise.resolve(new Response(unsafeProviderBody, { status: 502 }))) as typeof fetch);
 
   try {
     let message = "";
@@ -338,10 +347,10 @@ Deno.test("weekly automation blocks a revocation that lands after claim but befo
     },
   };
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (() => {
+  globalThis.fetch = answeringLiveProbe((() => {
     providerFetches += 1;
     throw new Error("provider must not run without current consent");
-  }) as typeof fetch;
+  }) as typeof fetch);
 
   try {
     let code = "";
@@ -471,10 +480,10 @@ Deno.test("weekly automation re-resolves and blocks a recipient change immediate
     },
   };
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (() => {
+  globalThis.fetch = answeringLiveProbe((() => {
     providerFetches += 1;
     throw new Error("provider must not run after recipient change");
-  }) as typeof fetch;
+  }) as typeof fetch);
 
   try {
     let code = "";
@@ -626,10 +635,10 @@ Deno.test("handler terminalizes every permanent weekly recipient error without p
   Deno.env.set("EVOLUTION_API_KEY", "synthetic-provider-key");
   const originalFetch = globalThis.fetch;
   let providerFetches = 0;
-  globalThis.fetch = (() => {
+  globalThis.fetch = answeringLiveProbe((() => {
     providerFetches += 1;
     throw new Error("provider must not run for permanent recipient errors");
-  }) as typeof fetch;
+  }) as typeof fetch);
 
   try {
     for (const code of codes) {
@@ -744,10 +753,10 @@ Deno.test("handler retries a transient weekly consent RPC failure without provid
   Deno.env.set("EVOLUTION_API_KEY", "synthetic-provider-key");
   const originalFetch = globalThis.fetch;
   let providerFetches = 0;
-  globalThis.fetch = (() => {
+  globalThis.fetch = answeringLiveProbe((() => {
     providerFetches += 1;
     throw new Error("provider must not run after transient consent check failure");
-  }) as typeof fetch;
+  }) as typeof fetch);
 
   try {
     const response = await handleAutomationRequest(
@@ -813,9 +822,9 @@ Deno.test("intercycle dispatcher audits provider-off deliveries without exposing
     },
   };
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (() => {
+  globalThis.fetch = answeringLiveProbe((() => {
     throw new Error("provider must not be called when config is missing");
-  }) as typeof fetch;
+  }) as typeof fetch);
 
   try {
     const result = await processIntercycleAnamnesisDeliveries({ admin: withRecoveryCheckpoints(admin) });
@@ -897,9 +906,9 @@ Deno.test("intercycle dispatcher cancels a rescoped cycle before token creation 
     },
   };
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (() => {
+  globalThis.fetch = answeringLiveProbe((() => {
     throw new Error("provider must not be called for cancelled cycle");
-  }) as typeof fetch;
+  }) as typeof fetch);
 
   try {
     const result = await processIntercycleAnamnesisDeliveries({
@@ -988,9 +997,9 @@ Deno.test("intercycle dispatcher cancels completed renewal-history enrollment be
     },
   };
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (() => {
+  globalThis.fetch = answeringLiveProbe((() => {
     throw new Error("provider must not be called for completed enrollment");
-  }) as typeof fetch;
+  }) as typeof fetch);
 
   try {
     const result = await processIntercycleAnamnesisDeliveries({
@@ -1079,9 +1088,9 @@ Deno.test("intercycle dispatcher retries enrollment lookup errors instead of can
     },
   };
   const originalFetch = globalThis.fetch;
-  globalThis.fetch = (() => {
+  globalThis.fetch = answeringLiveProbe((() => {
     throw new Error("provider must not be called when enrollment lookup fails");
-  }) as typeof fetch;
+  }) as typeof fetch);
 
   try {
     const result = await processIntercycleAnamnesisDeliveries({
