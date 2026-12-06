@@ -140,4 +140,3 @@ export async function resolveWhatsAppAssessmentVideoBlob({
 
   throw new Error("Não foi possível concluir o download do vídeo. Tente carregar novamente ou reabra a mídia na conversa.");
 }
-
