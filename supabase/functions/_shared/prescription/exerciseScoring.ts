@@ -24,6 +24,10 @@ type PreparedExercise = {
   metadata: string;
   equipment: string;
   muscleGroup: string;
+  /** canonicalMuscleSlug of every target, precomputed once per exercise. */
+  targetMuscleGroups: Array<string | null>;
+  /** True when the text matches the beginner-penalty pattern. */
+  advancedText: boolean;
   categories: string[];
 };
 
@@ -37,6 +41,12 @@ type PreparedRestriction = {
 
 type PreparedRequest = {
   keywords: string[];
+  /** keyword.split(/\s+/).filter(Boolean), computed once per request. */
+  keywordPieces: string[][];
+  /** True when the requested setup is empty/legacy or "academia completa". */
+  unrestrictedEquipment: boolean;
+  /** Content key of the normalized restrictions (cache key for restriction scores). */
+  restrictionsKey: string;
   equipment: string;
   requestedEquipment: string;
   level: string;
@@ -54,10 +64,10 @@ type CompetitivePool = {
 
 const catalogIndexCache = new WeakMap<ExerciseCatalogEntry[], PreparedExercise[]>();
 
+const BEGINNER_PENALTY_PATTERN = /avanc|complex|olimp|snatch|clean|salto/;
+
 function prepareExercise(exercise: ExerciseCatalogEntry): PreparedExercise {
-  return {
-    exercise,
-    text: normalizeText([
+  const text = normalizeText([
       exercise.name,
       exercise.description,
       exercise.muscle_group,
@@ -67,13 +77,18 @@ function prepareExercise(exercise: ExerciseCatalogEntry): PreparedExercise {
       exercise.targets?.map((target) => `${target.muscle_group} ${target.role ?? ""}`).join(" "),
       exercise.pain_limitation_tags?.join(" "),
       exercise.movement_pattern,
-    ].join(" ")),
+    ].join(" "));
+  return {
+    exercise,
+    text,
     metadata: normalizeText([
       exercise.contraindications,
       exercise.pain_limitation_tags,
     ]),
     equipment: normalizeText([exercise.name, exercise.equipment].join(" ")),
     muscleGroup: canonicalMuscleSlug(exercise.muscle_group) || "",
+    targetMuscleGroups: (exercise.targets || []).map((target) => canonicalMuscleSlug(target.muscle_group)),
+    advancedText: BEGINNER_PENALTY_PATTERN.test(text),
     categories: normalizeExerciseCategories(exercise),
   };
 }
@@ -87,21 +102,27 @@ function prepareCatalog(catalog: ExerciseCatalogEntry[]) {
 }
 
 function prepareRequest(request: ExercisePickRequest): PreparedRequest {
+  const restrictions = (request.restrictions || []).map((rule) => ({
+    active: rule.active,
+    severity: rule.severity,
+    affectedRegions: rule.affectedRegions.map(normalizeText),
+    avoidKeywords: rule.avoidKeywords.map(normalizeText),
+    preferKeywords: rule.preferKeywords.map(normalizeText),
+  }));
+  const keywords = request.keywords.map(normalizeText).filter(Boolean);
+  const requestedEquipment = normalizeRequestedEquipment(request.equipment);
   return {
-    keywords: request.keywords.map(normalizeText).filter(Boolean),
+    keywords,
+    keywordPieces: keywords.map((keyword) => keyword.split(/\s+/).filter(Boolean)),
+    unrestrictedEquipment: !requestedEquipment || hasFullEquipmentAccess(requestedEquipment),
     equipment: normalizeText(request.equipment),
-    requestedEquipment: normalizeRequestedEquipment(request.equipment),
+    requestedEquipment,
     level: normalizeText(request.fitnessLevel),
     preferredMuscleGroup: canonicalMuscleSlug(request.preferredMuscleGroup) || "",
     preferredCategory: canonicalCategorySlug(request.preferredCategory) || "",
     preferredPattern: normalizeText(request.preferredPattern),
-    restrictions: (request.restrictions || []).map((rule) => ({
-      active: rule.active,
-      severity: rule.severity,
-      affectedRegions: rule.affectedRegions.map(normalizeText),
-      avoidKeywords: rule.avoidKeywords.map(normalizeText),
-      preferKeywords: rule.preferKeywords.map(normalizeText),
-    })),
+    restrictions,
+    restrictionsKey: JSON.stringify(restrictions),
   };
 }
 
@@ -131,49 +152,100 @@ export function isEquipmentCompatible(exercise: ExerciseCatalogEntry, requestedE
   return isPreparedEquipmentCompatible(equipmentText(exercise), requested);
 }
 
+const EQUIPMENT_REQUIREMENTS = [
+  { exercise: /(maquina|smith|guiad|leg press|cadeira extensora|mesa flexora|voador|pec deck)/, available: /(maquina|smith|guiad)/ },
+  { exercise: /(cabo|polia|crossover|pulley)/, available: /(cabo|polia|crossover|pulley)/ },
+  { exercise: /(barra|barbell)/, available: /(barra|barbell)/ },
+  { exercise: /(halter|dumbbell)/, available: /(halter|dumbbell)/ },
+  { exercise: /(elastico|mini band|band)/, available: /(elastico|mini band|band)/ },
+  { exercise: /(kettlebell)/, available: /(kettlebell)/ },
+  { exercise: /(medicine ball|med ball)/, available: /(medicine ball|med ball)/ },
+  { exercise: /(trx|suspensao)/, available: /(trx|suspensao|funcional)/ },
+];
+
 function isPreparedEquipmentCompatible(exerciseEquipment: string, requested: string) {
   if (!requested || hasFullEquipmentAccess(requested)) return true;
-  const requirements = [
-    { exercise: /(maquina|smith|guiad|leg press|cadeira extensora|mesa flexora|voador|pec deck)/, available: /(maquina|smith|guiad)/ },
-    { exercise: /(cabo|polia|crossover|pulley)/, available: /(cabo|polia|crossover|pulley)/ },
-    { exercise: /(barra|barbell)/, available: /(barra|barbell)/ },
-    { exercise: /(halter|dumbbell)/, available: /(halter|dumbbell)/ },
-    { exercise: /(elastico|mini band|band)/, available: /(elastico|mini band|band)/ },
-    { exercise: /(kettlebell)/, available: /(kettlebell)/ },
-    { exercise: /(medicine ball|med ball)/, available: /(medicine ball|med ball)/ },
-    { exercise: /(trx|suspensao)/, available: /(trx|suspensao|funcional)/ },
-  ];
+  return matchesEquipmentRequirements(exerciseEquipment, requested);
+}
 
-  return requirements.every((requirement) =>
+/** Same rule as isPreparedEquipmentCompatible once the request is known to be limited. */
+function matchesEquipmentRequirements(exerciseEquipment: string, requested: string) {
+  return EQUIPMENT_REQUIREMENTS.every((requirement) =>
     !requirement.exercise.test(exerciseEquipment) || requirement.available.test(requested)
   );
 }
 
-function scorePreparedExercise(prepared: PreparedExercise, request: ExercisePickRequest, normalized: PreparedRequest) {
-  const { exercise, text, metadata: meta } = prepared;
+function restrictionScore(prepared: PreparedExercise, restrictions: PreparedRestriction[]) {
+  const { text, metadata: meta } = prepared;
   let score = 0;
-
-  for (const keyword of normalized.keywords) {
-    if (text.includes(keyword)) score += 5;
-    const pieces = keyword.split(/\s+/).filter(Boolean);
-    score += pieces.filter((piece) => text.includes(piece)).length;
-  }
-
-  if (normalized.preferredMuscleGroup && (prepared.muscleGroup === normalized.preferredMuscleGroup ||
-    exercise.targets?.some((target) => canonicalMuscleSlug(target.muscle_group) === normalized.preferredMuscleGroup))) score += 4;
-  if (normalized.preferredCategory && prepared.categories.includes(normalized.preferredCategory)) score += 4;
-  if (normalized.preferredPattern && text.includes(normalized.preferredPattern)) score += 4;
-  if (normalized.equipment && text.includes(normalized.equipment)) score += 2;
-  if (normalized.level.includes("inic") && /avanc|complex|olimp|snatch|clean|salto/.test(text)) score -= 5;
-  if (request.usedIds?.has(exercise.id)) score -= 4;
-  if (request.preferredExerciseIds?.has(exercise.id)) score += 12;
-
-  for (const rule of normalized.restrictions) {
+  for (const rule of restrictions) {
     if (!rule.active) continue;
     if (rule.preferKeywords.some((keyword) => text.includes(keyword))) score += rule.severity === "severa" ? 8 : 4;
     if (rule.avoidKeywords.some((keyword) => text.includes(keyword) || meta.includes(keyword))) score -= 9;
     if (rule.affectedRegions.some((region) => meta.includes(region))) score -= 6;
     if (rule.severity === "severa" && rule.avoidKeywords.some((keyword) => text.includes(keyword))) score -= 20;
+  }
+  return score;
+}
+
+type RestrictionScores = { scores: Int32Array; computed: Uint8Array };
+
+// The restriction rules are identical for every slot of one generation, while
+// keywords change per slot. Their contribution is a pure function of the
+// prepared exercise and the normalized rules, so it is memoized per prepared
+// catalog (weakly held: a new catalog/Edge request starts empty) and per rules
+// content, and filled lazily only for the exercises actually scored.
+const restrictionScoresCache = new WeakMap<PreparedExercise[], Map<string, RestrictionScores>>();
+
+function restrictionScoresFor(catalog: PreparedExercise[], normalized: PreparedRequest): RestrictionScores {
+  let byRules = restrictionScoresCache.get(catalog);
+  if (!byRules) {
+    byRules = new Map();
+    restrictionScoresCache.set(catalog, byRules);
+  }
+  let entry = byRules.get(normalized.restrictionsKey);
+  if (!entry) {
+    entry = { scores: new Int32Array(catalog.length), computed: new Uint8Array(catalog.length) };
+    byRules.set(normalized.restrictionsKey, entry);
+  }
+  return entry;
+}
+
+function scorePreparedExercise(
+  prepared: PreparedExercise,
+  request: ExercisePickRequest,
+  normalized: PreparedRequest,
+  cachedRestriction?: { cache: RestrictionScores; index: number },
+) {
+  const { exercise, text } = prepared;
+  let score = 0;
+
+  const { keywords, keywordPieces } = normalized;
+  for (let keywordIndex = 0; keywordIndex < keywords.length; keywordIndex += 1) {
+    if (text.includes(keywords[keywordIndex])) score += 5;
+    for (const piece of keywordPieces[keywordIndex]) {
+      if (text.includes(piece)) score += 1;
+    }
+  }
+
+  if (normalized.preferredMuscleGroup && (prepared.muscleGroup === normalized.preferredMuscleGroup ||
+    prepared.targetMuscleGroups.some((slug) => slug === normalized.preferredMuscleGroup))) score += 4;
+  if (normalized.preferredCategory && prepared.categories.includes(normalized.preferredCategory)) score += 4;
+  if (normalized.preferredPattern && text.includes(normalized.preferredPattern)) score += 4;
+  if (normalized.equipment && text.includes(normalized.equipment)) score += 2;
+  if (normalized.level.includes("inic") && prepared.advancedText) score -= 5;
+  if (request.usedIds?.has(exercise.id)) score -= 4;
+  if (request.preferredExerciseIds?.has(exercise.id)) score += 12;
+
+  if (cachedRestriction) {
+    const { cache, index } = cachedRestriction;
+    if (!cache.computed[index]) {
+      cache.scores[index] = restrictionScore(prepared, normalized.restrictions);
+      cache.computed[index] = 1;
+    }
+    score += cache.scores[index];
+  } else {
+    score += restrictionScore(prepared, normalized.restrictions);
   }
 
   return score;
@@ -187,7 +259,12 @@ export function pickCatalogExercise(request: ExercisePickRequest): ExerciseCatal
   if (!request.catalog.length) return null;
   const catalog = prepareCatalog(request.catalog);
   const normalized = prepareRequest(request);
+  const restrictionCache = restrictionScoresFor(catalog, normalized);
   const isHardExcluded = (exercise: ExerciseCatalogEntry) => request.hardExcludedIds?.has(exercise.id);
+  const isCompatible = (prepared: PreparedExercise) =>
+    normalized.unrestrictedEquipment || matchesEquipmentRequirements(prepared.equipment, normalized.requestedEquipment);
+  const scoreAt = (index: number) =>
+    scorePreparedExercise(catalog[index], request, normalized, { cache: restrictionCache, index });
   const equivalentIds = new Set<string>();
   for (const prepared of catalog) {
     if (normalized.keywords.some((keyword) => prepared.text.includes(keyword))) {
@@ -195,15 +272,18 @@ export function pickCatalogExercise(request: ExercisePickRequest): ExerciseCatal
     }
   }
   const equivalentCandidates: ExerciseCatalogEntry[] = [];
-  for (const prepared of catalog) {
-    const exercise = prepared.exercise;
-    if (
-      equivalentIds.has(exercise.id) &&
-      isPreparedEquipmentCompatible(prepared.equipment, normalized.requestedEquipment) &&
-      !isHardExcluded(exercise) &&
-      !request.usedIds?.has(exercise.id) &&
-      scorePreparedExercise(prepared, request, normalized) > 0
-    ) equivalentCandidates.push(exercise);
+  if (equivalentIds.size) {
+    for (let index = 0; index < catalog.length; index += 1) {
+      const prepared = catalog[index];
+      const exercise = prepared.exercise;
+      if (
+        equivalentIds.has(exercise.id) &&
+        isCompatible(prepared) &&
+        !isHardExcluded(exercise) &&
+        !request.usedIds?.has(exercise.id) &&
+        scoreAt(index) > 0
+      ) equivalentCandidates.push(exercise);
+    }
   }
   const rotationSeed = Math.max(0, Math.floor(Number(request.rotationSeed) || 0));
   if (equivalentCandidates.length) return equivalentCandidates[rotationSeed % equivalentCandidates.length];
@@ -222,10 +302,11 @@ export function pickCatalogExercise(request: ExercisePickRequest): ExerciseCatal
   };
   const notUsed = createPool();
   const acceptable = createPool();
-  for (const prepared of catalog) {
+  for (let index = 0; index < catalog.length; index += 1) {
+    const prepared = catalog[index];
     const exercise = prepared.exercise;
-    if (isHardExcluded(exercise) || !isPreparedEquipmentCompatible(prepared.equipment, normalized.requestedEquipment)) continue;
-    const score = scorePreparedExercise(prepared, request, normalized);
+    if (isHardExcluded(exercise) || !isCompatible(prepared)) continue;
+    const score = scoreAt(index);
     if (score <= 0) continue;
     addCompetitive(acceptable, exercise, score);
     if (!request.usedIds?.has(exercise.id)) addCompetitive(notUsed, exercise, score);
