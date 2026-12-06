@@ -80,4 +80,20 @@ describe("professor assistant anchoring", () => {
     // v1 sat 24px from the left and 68px above the bottom on the narrow viewport.
     expect(result.current.position).toMatchObject({ x: 24, y: 800 - 76 - 68 });
   });
+
+  it("persists the migrated anchor so a reload after resizing keeps the chosen edges", () => {
+    // Bottom-right on a 390px screen: 40px from the right, 50px above the bottom.
+    window.localStorage.setItem(
+      "bnito-professor-position-v1",
+      JSON.stringify({ x: 390 - 76 - 40, y: 844 - 76 - 50 }),
+    );
+    const first = renderHook(() => useProfessorAssistantDrag(false, false, "/admin"));
+    first.unmount();
+    expect(window.localStorage.getItem("bnito-professor-position-v1")).toBeNull();
+
+    // Reload on a wide screen: must stay bottom-right, not be re-converted to the left edge.
+    setWindowSize(wide.width, wide.height);
+    const { result } = renderHook(() => useProfessorAssistantDrag(false, false, "/admin"));
+    expect(result.current.position).toMatchObject({ x: 1280 - 76 - 40, y: 800 - 76 - 50 });
+  });
 });

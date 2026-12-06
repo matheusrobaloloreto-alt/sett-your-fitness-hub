@@ -76,7 +76,16 @@ function initialAnchor(): AssistantAnchor {
     // Migrate the absolute v1 preference once, relative to the current viewport.
     const legacy = JSON.parse(window.localStorage.getItem(LEGACY_POSITION_KEY) || "null");
     if (legacy && Number.isFinite(legacy.x) && Number.isFinite(legacy.y)) {
-      return anchorFromPosition({ x: legacy.x, y: legacy.y }, currentViewport());
+      const migrated = anchorFromPosition({ x: legacy.x, y: legacy.y }, currentViewport());
+      // Persist immediately so a later resize + reload keeps the same edges
+      // instead of re-converting the absolute v1 pixels against a new viewport.
+      try {
+        window.localStorage.setItem(POSITION_KEY, JSON.stringify(migrated));
+        window.localStorage.removeItem(LEGACY_POSITION_KEY);
+      } catch {
+        // Optional storage: keep the in-memory anchor for this mount.
+      }
+      return migrated;
     }
   } catch {
     // Storage can be unavailable or contain an obsolete value.
