@@ -116,6 +116,8 @@ jobs:
       - run: npm ci
       - name: Weekly consent rollout mutation gate
         run: npm run test:weekly-consent-rollout-mutations
+      - name: WhatsApp connection and send-preview regressions
+        run: npm run test:whatsapp-regressions
       - name: Weekly consent dispatcher Deno gate
         run: npx -y deno@2.9.4 test --allow-env --allow-net=provider.invalid supabase/functions/process-automation-sessions/index.test.ts
       - name: Application regression suite

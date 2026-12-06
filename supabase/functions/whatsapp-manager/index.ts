@@ -655,8 +655,19 @@ Deno.serve(async (req) => {
           issue: "whatsapp_instance_not_connected" as WhatsAppProviderIssue,
         };
       }
-      if (instanceRow?.status !== "connected") {
-        await persistInstance({ status: "connected", qr_code: null });
+      if (instanceRow && instanceRow.status !== "connected") {
+        // Best-effort self-heal of a stale cached status. The provider already
+        // confirmed the session, so a failed write must not block the send, and
+        // later sequence parts in this request must not rewrite it.
+        try {
+          await persistInstance({ status: "connected", qr_code: null });
+          instanceRow.status = "connected";
+        } catch (error) {
+          console.warn(
+            "[whatsapp-manager] live status self-heal failed:",
+            error instanceof Error ? error.message : String(error),
+          );
+        }
       }
       return { ok: true as const };
     };
