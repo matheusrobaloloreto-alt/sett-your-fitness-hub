@@ -255,6 +255,7 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
   const annotationDrawingRef = useRef(false);
   const annotationStartRef = useRef<{ x: number; y: number } | null>(null);
   const initialVideoRequestRef = useRef(0);
+  const initialVideoInFlightRef = useRef(0);
   const activeProtocol = autoProtocol === 'company' ? companyCapture : PROTOCOL_PRESETS[autoProtocol];
   const isCompanyView = (vista: string) => autoProtocol === 'company' && companyCapture.vistas.includes(vista);
   const companyViewLabel = (vista: string) => isCompanyView(vista) ? companyCapture.labels[companyCapture.vistas.indexOf(vista)] : vista;
@@ -616,6 +617,7 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
     const isCurrentRequest = () => initialVideoRequestRef.current === requestVersion;
     const video = videoRef.current;
     if (!video) return;
+    initialVideoInFlightRef.current = requestVersion;
     setInitialVideoLoading(true);
     setInitialVideoError("");
     setError("");
@@ -652,24 +654,41 @@ export default function VideoAssessment({ studentId, companyId, assessmentContex
     } catch (loadError: unknown) {
       if (isCurrentRequest()) setInitialVideoError(errorMessage(loadError));
     } finally {
-      if (isCurrentRequest()) setInitialVideoLoading(false);
+      if (isCurrentRequest()) {
+        initialVideoInFlightRef.current = 0;
+        setInitialVideoLoading(false);
+      }
     }
   }
 
   // Tenta automaticamente uma vez por mensagem; falhas mantêm o handoff para retry manual.
+  // O efeito depende da identidade da mensagem, não do objeto: o Studio pode
+  // reenviar um handoff igual (novo objeto) no meio do download, e cancelar a
+  // carga nesse momento deixava "Carregando…" e "Extraindo cortes 0/N" presos.
+  const initialVideoKey = initialWhatsAppVideo && studentId && companyId
+    ? `${initialWhatsAppVideo.chatId}:${initialWhatsAppVideo.messageId}:${studentId}:${companyId}`
+    : null;
   const initialVideoAttemptRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!initialWhatsAppVideo || !studentId || !companyId) return;
-    const key = `${initialWhatsAppVideo.chatId}:${initialWhatsAppVideo.messageId}:${studentId}:${companyId}`;
-    if (initialVideoAttemptRef.current === key) return;
-    initialVideoAttemptRef.current = key;
+    if (!initialVideoKey) return;
+    if (initialVideoAttemptRef.current === initialVideoKey) return;
+    initialVideoAttemptRef.current = initialVideoKey;
     const requestVersion = ++initialVideoRequestRef.current;
     void loadInitialWhatsAppVideo(requestVersion);
     return () => {
-      if (initialVideoRequestRef.current === requestVersion) initialVideoRequestRef.current += 1;
+      if (initialVideoRequestRef.current !== requestVersion) return;
+      const wasInFlight = initialVideoInFlightRef.current === requestVersion;
+      initialVideoRequestRef.current += 1;
+      if (!wasInFlight) return;
+      // A troca real de mensagem/aluno cancelou a carga: limpa os indicadores
+      // que o pedido cancelado não vai mais limpar e permite nova tentativa.
+      initialVideoInFlightRef.current = 0;
+      initialVideoAttemptRef.current = null;
+      setInitialVideoLoading(false);
+      setExtracting(false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialWhatsAppVideo, studentId, companyId]);
+  }, [initialVideoKey]);
 
   // ── Captura frame manual (treinador pausa onde quiser) ───────────────────
   async function captureManual() {

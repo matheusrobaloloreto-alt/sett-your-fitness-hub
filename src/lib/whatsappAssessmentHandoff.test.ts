@@ -215,7 +215,11 @@ describe("WhatsApp -> Studio assessment handoff", () => {
     expect(assessment).toContain("const initialVideoRequestRef = useRef(0)");
     expect(assessment).toContain("const isCurrentRequest = () => initialVideoRequestRef.current === requestVersion");
     expect(assessment).toContain("if (!shouldContinue()) return false");
-    expect(assessment).toContain("if (initialVideoRequestRef.current === requestVersion) initialVideoRequestRef.current += 1");
+    expect(assessment).toContain("if (initialVideoRequestRef.current !== requestVersion) return;");
+    expect(assessment).toContain("initialVideoRequestRef.current += 1;");
+    // Keyed by message identity: an equal handoff object must not cancel the load
+    // (behaviour covered in src/components/VideoAssessment.initialVideo.test.tsx).
+    expect(assessment).toContain("}, [initialVideoKey]);");
   });
 
   it("lets the embedded student Studio consume only handoffs for the same profile student", async () => {
