@@ -1,5 +1,6 @@
 import { isSecondaryCardInstallment, matchesLinkedSecondaryInstallment, matchesSecondaryInstallmentOrder, secondaryInstallmentOrderId, uniquePrimaryCardCharge } from "../_shared/asaas-installment-webhook.ts";
 import { asaasPaymentStatus } from "../_shared/asaas-payment-status.ts";
+import { shouldIgnoreUnknownAsaasCharge } from "../_shared/asaas-payment-ownership.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import {
   asaasApiUrl,
@@ -41,9 +42,10 @@ function requireAsaasApiConfig(): AsaasApiConfig {
   }
 }
 
-async function completeEvent(eventId: string) {
+async function completeEvent(eventId: string, note: string | null = null) {
   const { error } = await supabaseAdmin.from("integration_webhook_events").update({
     status: "completed",
+    error: note,
     processed_at: new Date().toISOString(),
   }).eq("provider", "asaas").eq("event_id", eventId);
   if (error) throw new Error(`Falha ao concluir evento Asaas: ${error.message}`);
@@ -279,10 +281,22 @@ Deno.serve(async (req) => {
       .update({ status: newStatus })
       .eq("asaas_payment_id", asaasPaymentId)
       .select("student_id, company_id, plan_id, enrollment_id")
-      .single();
+      .maybeSingle();
 
     if (paymentError) {
       console.error("Error updating payment:", paymentError);
+      throw new HttpError(409, "Pagamento confirmado no provedor, mas não encontrado localmente.");
+    }
+    if (!localPayment) {
+      // A charge created outside SETT never gets a local row. Answering 409
+      // would make Asaas resend it forever and hold the sequential queue.
+      if (shouldIgnoreUnknownAsaasCharge(remotePayment)) {
+        console.log("Asaas webhook ignored: charge not created by SETT", JSON.stringify({ asaasPaymentId }));
+        await completeEvent(eventId, "ignored: charge not created by SETT");
+        return new Response(JSON.stringify({ received: true, ignored: "not_sett_charge" }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
       throw new HttpError(409, "Pagamento confirmado no provedor, mas não encontrado localmente.");
     }
 
