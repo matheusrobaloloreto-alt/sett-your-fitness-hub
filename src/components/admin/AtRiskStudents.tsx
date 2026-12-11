@@ -11,7 +11,8 @@ import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useMaster } from "@/contexts/MasterContext";
-import { deriveStudentStatus, riskReasons, STUDENT_STATUS_LABELS, STUDENT_STATUS_COLORS, type StudentStatus } from "@/lib/studentStatus";
+import { deriveStudentStatus, riskReasons, studentsWithOverduePayments, STUDENT_STATUS_LABELS, STUDENT_STATUS_COLORS, type StudentStatus } from "@/lib/studentStatus";
+import { businessDateYmd } from "@/lib/businessDate";
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { createPlansLink, openStudentChat } from "@/lib/studentChat";
@@ -29,10 +30,10 @@ interface RiskRow {
   message: string;           // próxima melhor ação: mensagem pronta pro aluno
   tone: "red" | "amber";     // semáforo
   cycleEndsInDays?: number | null;
+  contractEndsInDays?: number | null;
   scheduledStart?: boolean;
   enrollmentId?: string;
 }
-const PAID = ["CONFIRMED", "RECEIVED", "RECEIVED_IN_CASH"];
 
 // Mensagem pronta por situação (tom humano, aberta como rascunho no chat interno).
 function buildMessage(name: string, status: StudentStatus, reasons: string[], pain?: string | null): string {
@@ -86,7 +87,7 @@ export function AtRiskStudents({ readOnly = false, routePrefix = "admin" }: { re
       if (ids.length === 0) { setRows([]); setLoading(false); return; }
 
       const results = await Promise.all([
-        supabase.from("payments").select("student_id, status").in("student_id", ids).not("status", "in", `(${PAID.map((s) => `"${s}"`).join(",")})`),
+        supabase.from("payments").select("student_id, status, due_date, created_at, enrollment_id, plan_id, renewal_of_enrollment_id").in("student_id", ids),
         supabase.from("workout_sessions").select("student_id, completed_at").in("student_id", ids).eq("status", "completed"),
         supabase.from("whatsapp_chats").select("id, student_id").in("student_id", ids),
         supabase.from("training_cycles").select("id, enrollment_id, student_id, company_id, cycle_number, start_date, end_date, status, superseded_by_cycle_id, prescription_cleared_at, prescribed_offline_at").in("student_id", ids).eq("company_id", effectiveCompanyId),
@@ -107,7 +108,7 @@ export function AtRiskStudents({ readOnly = false, routePrefix = "admin" }: { re
       const bundles = new Set((bundleResult.data ?? []).filter(bundle => bundle.status !== 'failed').map(bundle => bundle.training_cycle_id));
       const scheduleCycles: PrescriptionScheduleCycle[] = (cycles ?? []).map(cycle => ({ ...cycle, has_usable_workouts: materialized.has(cycle.id), has_workouts: materialized.has(cycle.id), has_bundle: bundles.has(cycle.id) }));
 
-      const overdue = new Set((pays ?? []).map((p: any) => p.student_id));
+      const overdue = studentsWithOverduePayments((pays ?? []) as any[], businessDateYmd());
       const lastSession: Record<string, string> = {};
       (sessions ?? []).forEach((s: any) => { if (s.completed_at && (!lastSession[s.student_id] || s.completed_at > lastSession[s.student_id]) ) lastSession[s.student_id] = s.completed_at; });
       const chatByStudent: Record<string, string> = {};
@@ -130,9 +131,11 @@ export function AtRiskStudents({ readOnly = false, routePrefix = "admin" }: { re
         const currentWorkoutCycles = coverage?.cycles.filter(cycle => coverage.currentWorkoutCycleIds.includes(cycle.id)) ?? [];
         const endDay = currentWorkoutCycles.length ? Math.min(...currentWorkoutCycles.map(cycle => scheduleDay(cycle.end_date)), coverage?.term?.end ?? Infinity) : NaN;
         const cycleEndsInDays = Number.isFinite(endDay) ? Math.round((endDay - scheduleDay(new Date())) / 86400000) : null;
+        const contractEndDay = enrollment?.end_date ? scheduleDay(enrollment.end_date) : NaN;
+        const contractEndsInDays = Number.isFinite(contractEndDay) ? Math.round((contractEndDay - scheduleDay(new Date())) / 86400000) : null;
         const signals = {
           baseStatus: s.status, hasAnamnesis: true, hasAssessment: true, hasActiveWorkout: coverage?.hasCurrentWorkout ?? false,
-          daysSinceLastTraining: daysSince, paymentOverdue: overdue.has(s.id), cycleEndsInDays,
+          daysSinceLastTraining: daysSince, paymentOverdue: overdue.has(s.id), cycleEndsInDays, contractEndsInDays,
         };
         const status = deriveStudentStatus(signals, policy);
         const pain = painByStudent[s.id] ?? null;
@@ -150,7 +153,7 @@ export function AtRiskStudents({ readOnly = false, routePrefix = "admin" }: { re
           if (reassessDue) reasons.unshift(`Reavaliação devida (última há ${Math.floor((now - new Date(la).getTime()) / 86400000)}d)`);
           if (pain) reasons.unshift(`Dor: ${pain}`);
           out.push({
-            id: s.id, name: s.full_name, status, reasons, scheduledStart: coverage?.notStarted, chatId: chatByStudent[s.id], pain, cycleEndsInDays, enrollmentId: enrollment?.id,
+            id: s.id, name: s.full_name, status, reasons, scheduledStart: coverage?.notStarted, chatId: chatByStudent[s.id], pain, cycleEndsInDays, contractEndsInDays, enrollmentId: enrollment?.id,
             message: buildMessage(s.full_name, status, reasons, pain),
             tone: pain || status === "risco" ? "red" : "amber",
           });
@@ -181,8 +184,8 @@ export function AtRiskStudents({ readOnly = false, routePrefix = "admin" }: { re
       message: row.message,
       ...(renewal ? {
         companyId: effectiveCompanyId,
-        messageEvent: typeof row.cycleEndsInDays === 'number' && row.cycleEndsInDays <= 0 ? 'renewal_overdue' as const : 'renewal_due' as const,
-        messageValues: { nome: row.name, primeiro_nome: row.name.trim().split(/\s+/)[0], link, prazo: typeof row.cycleEndsInDays === 'number' ? String(row.cycleEndsInDays) : '' },
+        messageEvent: typeof row.contractEndsInDays === 'number' && row.contractEndsInDays < 0 ? 'renewal_overdue' as const : 'renewal_due' as const,
+        messageValues: { nome: row.name, primeiro_nome: row.name.trim().split(/\s+/)[0], link, prazo: typeof row.contractEndsInDays === 'number' ? String(row.contractEndsInDays) : '' },
       } : {}),
       onNoChat: () => toast.error("Esse aluno ainda não tem telefone ou conversa cadastrada."),
       });

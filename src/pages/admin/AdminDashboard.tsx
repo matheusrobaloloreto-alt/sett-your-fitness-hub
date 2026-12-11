@@ -42,6 +42,7 @@ interface DashboardData {
 }
 
 const renewalFilters = {
+  attention: { label: "Atrasados e próximos", empty: "Nenhuma renovação atrasada ou dentro do prazo de aviso." },
   currentMonth: { label: "Este mês", empty: "Nenhuma renovação em aberto neste mês." },
   previousMonth: { label: "Mês passado", empty: "Nenhuma renovação em aberto no mês passado." },
   all: { label: "Todos", empty: "Nenhuma renovação em aberto." },
@@ -295,7 +296,7 @@ export default function AdminDashboard({
   const navigate = useNavigate();
   const [view, setView] = useState<"all" | "mine">("all");
   const mine = view === "mine";
-  const [renewalFilter, setRenewalFilter] = useState<RenewalPeriod>("currentMonth");
+  const [renewalFilter, setRenewalFilter] = useState<RenewalPeriod>("attention");
   const [preparingRenewal, setPreparingRenewal] = useState(false);
   const [cycleFilter, setCycleFilter] = useState<"all" | "pending" | "overdue">("all");
   const routePrefix = routePrefixOverride ?? (role === "master" && isViewingCompany ? "admin" : role);
@@ -397,7 +398,7 @@ export default function AdminDashboard({
     .filter(row => !row.next_ready && (!mine || studentIds.has(row.student_id)))
     .sort((a, b) => a.days_left - b.days_left);
   const trainerMap = data?.trainerMap ?? {};
-  const visibleRenewals = dashboardRenewalsForPeriod(expiringContracts, renewalFilter, day);
+  const visibleRenewals = dashboardRenewalsForPeriod(expiringContracts, renewalFilter, day, policy.renewal_notice_days);
   const visibleCycleCountdowns = cycleCountdowns.filter((cycle: any) => (
     cycleFilter === "pending" ? Number(cycle.days_left) >= 0 : cycleFilter === "overdue" ? Number(cycle.days_left) < 0 : true
   ));
@@ -552,7 +553,7 @@ export default function AdminDashboard({
                           )}
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="rounded bg-destructive/20 px-2 py-1 text-xs font-medium text-destructive font-mono-data">
+                          <span className={`rounded px-2 py-1 text-xs font-medium font-mono-data ${daysLeft <= policy.renewal_notice_days ? "bg-destructive/20 text-destructive" : daysLeft <= 15 ? "bg-warning/20 text-warning" : "bg-primary/20 text-primary"}`}>
                             {daysLeft < 0 ? `${Math.abs(daysLeft)}d em atraso` : daysLeft === 0 ? "Vence hoje" : `${daysLeft}d restantes`}
                           </span>
                           {canOpenStudent && (

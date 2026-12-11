@@ -121,6 +121,7 @@ const triggerLabels: Record<string, string> = {
   weekly_contact: "Contato semanal (com consentimento)",
   no_workout_7d: "Sem Treino (7 dias)",
   payment_pending: "Pagamento Pendente",
+  renewal_due: "Renovação de plano (aviso, vencimento e atraso)",
 };
 
 export default function WhatsAppAutomation() {
@@ -312,6 +313,13 @@ export default function WhatsAppAutomation() {
                   ) : staffEditor && (
                     <WeeklyContactSettings key={`${effectiveCompanyId}:${selectedFlow.id}`} companyId={effectiveCompanyId} flowId={selectedFlow.id} onPendingChange={setWeeklyDraftPending} />
                   )
+                )}
+                {selectedFlow.trigger_type === "renewal_due" && (
+                  <p className="border-b border-border p-3 text-xs text-muted-foreground" data-testid="renewal-trigger-help">
+                    Dispara uma vez por matrícula em cada etapa: dentro do prazo de aviso antes do vencimento, no dia do vencimento
+                    e entre 3 e 10 dias de atraso. Variáveis: {"{{primeiro_nome}}"}, {"{{vencimento}}"}, {"{{prazo}}"} (dias até o fim; negativo se vencido),
+                    {" {{dias_atraso}}"}, {"{{plano}}"} e {"{{renewal_stage}}"} (aviso, hoje ou atrasado). Não inclui link de pagamento automaticamente.
+                  </p>
                 )}
                 <FlowCanvas flowId={selectedFlow.id} companyId={selectedFlow.company_id} triggerType={selectedFlow.trigger_type} />
               </>

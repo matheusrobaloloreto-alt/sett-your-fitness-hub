@@ -44,6 +44,52 @@ export interface StudentSignals {
   daysSinceLastTraining?: number | null;
   paymentOverdue?: boolean;
   cycleEndsInDays?: number | null;    // dias até o fim do ciclo (negativo = vencido)
+  /** Dias até o fim do contrato (matrícula). Quando informado, só ele decide "renovação":
+   * o fim de um ciclo de treino com contrato vigente é troca de ciclo, não renovação de plano. */
+  contractEndsInDays?: number | null;
+}
+
+const PAID_PAYMENT_STATUSES = new Set(["CONFIRMED", "RECEIVED", "RECEIVED_IN_CASH"]);
+
+type PaymentLike = {
+  student_id: string; status: string | null; due_date?: string | null; created_at?: string | null;
+  enrollment_id?: string | null; plan_id?: string | null; renewal_of_enrollment_id?: string | null;
+};
+
+/** A paid charge only replaces an overdue one when it settles the same obligation. */
+function settlesSameObligation(overdue: PaymentLike, paid: PaymentLike) {
+  if (overdue.enrollment_id) return paid.enrollment_id === overdue.enrollment_id;
+  if (overdue.renewal_of_enrollment_id) return paid.renewal_of_enrollment_id === overdue.renewal_of_enrollment_id;
+  // Unlinked checkout attempt: replaced only by a later paid checkout for the same plan.
+  return !!overdue.plan_id && paid.plan_id === overdue.plan_id;
+}
+
+/**
+ * Alunos com cobrança realmente em atraso: vencida (OVERDUE, ou PENDING com vencimento
+ * passado) e sem pagamento confirmado posterior da MESMA obrigação (mesma matrícula,
+ * mesma renovação ou, para checkout sem matrícula, mesmo plano). Um pagamento de outra
+ * cobrança não esconde a dívida; estornos não contam como atraso.
+ */
+export function studentsWithOverduePayments(payments: PaymentLike[], today: string): Set<string> {
+  const paidByStudent = new Map<string, PaymentLike[]>();
+  for (const payment of payments) {
+    if (!PAID_PAYMENT_STATUSES.has(String(payment.status))) continue;
+    paidByStudent.set(payment.student_id, [...(paidByStudent.get(payment.student_id) || []), payment]);
+  }
+  const overdue = new Set<string>();
+  for (const payment of payments) {
+    const status = String(payment.status);
+    const late = status === "OVERDUE" || (status === "PENDING" && !!payment.due_date && payment.due_date < today);
+    if (!late) continue;
+    const replaced = (paidByStudent.get(payment.student_id) || []).some((paid) =>
+      (paid.created_at || "") > (payment.created_at || "") && settlesSameObligation(payment, paid));
+    if (!replaced) overdue.add(payment.student_id);
+  }
+  return overdue;
+}
+
+function renewalDays(s: StudentSignals) {
+  return "contractEndsInDays" in s ? s.contractEndsInDays : s.cycleEndsInDays;
 }
 
 /**
@@ -60,11 +106,12 @@ export function deriveStudentStatus(s: StudentSignals, policy: RiskPolicy = DEFA
 
   // Já ativo — checa sinais de risco / renovação.
   if (s.baseStatus === "awaiting_renewal") return "renovacao";
-  if (typeof s.cycleEndsInDays === "number" && s.cycleEndsInDays <= 0) return "renovacao";
+  const renewalInDays = renewalDays(s);
+  if (typeof renewalInDays === "number" && renewalInDays <= 0) return "renovacao";
 
   if (s.paymentOverdue) return "risco";
   if (typeof s.daysSinceLastTraining === "number" && s.daysSinceLastTraining >= policy.risk_no_workout_days) return "risco";
-  if (typeof s.cycleEndsInDays === "number" && s.cycleEndsInDays <= policy.renewal_notice_days) return "renovacao";
+  if (typeof renewalInDays === "number" && renewalInDays <= policy.renewal_notice_days) return "renovacao";
 
   return "ativo";
 }
@@ -75,6 +122,8 @@ export function riskReasons(s: StudentSignals, policy: RiskPolicy = DEFAULT_COMP
   if (s.paymentOverdue) reasons.push("Pagamento em atraso");
   if (typeof s.daysSinceLastTraining === "number" && s.daysSinceLastTraining >= policy.risk_no_workout_days)
     reasons.push(`Sem treinar há ${s.daysSinceLastTraining} dias`);
+  if (typeof s.contractEndsInDays === "number" && s.contractEndsInDays <= policy.renewal_notice_days)
+    reasons.push(s.contractEndsInDays < 0 ? "Contrato vencido" : s.contractEndsInDays === 0 ? "Contrato vence hoje" : `Contrato vence em ${s.contractEndsInDays} dias`);
   if (typeof s.cycleEndsInDays === "number" && s.cycleEndsInDays <= policy.renewal_notice_days)
     reasons.push(s.cycleEndsInDays <= 0 ? "Ciclo vencido" : `Ciclo vence em ${s.cycleEndsInDays} dias`);
   if (!s.hasActiveWorkout) reasons.push("Sem treino ativo");

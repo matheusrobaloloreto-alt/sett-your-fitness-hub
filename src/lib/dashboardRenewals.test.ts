@@ -44,6 +44,25 @@ describe("dashboard renewal enrollment selection", () => {
   });
 });
 
+describe("default renewal queue: overdue + notice window", () => {
+  const rows = [
+    contract({ id: "00000000-0000-0000-0000-00000000000a", student_id: "late-240", end_date: "2026-04-14" }),
+    contract({ id: "00000000-0000-0000-0000-00000000000b", student_id: "late-nov", end_date: "2026-11-30" }),
+    contract({ id: "00000000-0000-0000-0000-00000000000c", student_id: "today", end_date: "2026-12-10" }),
+    contract({ id: "00000000-0000-0000-0000-00000000000d", student_id: "next-month", end_date: "2027-01-03" }),
+    contract({ id: "00000000-0000-0000-0000-00000000000e", student_id: "far", end_date: "2027-10-01" }),
+  ];
+
+  it("shows every overdue contract and those due within the notice days, across months", () => {
+    expect(dashboardRenewalsForPeriod(rows, "attention", "2026-12-10", 7).map(row => [row.contract.student_id, row.daysLeft]))
+      .toEqual([["late-240", -240], ["late-nov", -10], ["today", 0]]);
+    // Year turn: a contract due on 03/01 is flagged on 28/12, not only on 01/01.
+    expect(dashboardRenewalsForPeriod(rows, "attention", "2026-12-28", 7).map(row => row.contract.student_id))
+      .toEqual(["late-240", "late-nov", "today", "next-month"]);
+    expect(dashboardRenewalsForPeriod(rows, "currentMonth", "2026-12-28").map(row => row.contract.student_id)).toEqual(["today"]);
+  });
+});
+
 describe("dashboard renewal snapshot compatibility", () => {
   const snapshot: CompanyDashboardSnapshot = {
     version: 1, companyId, asOfDate: "2026-11-10",

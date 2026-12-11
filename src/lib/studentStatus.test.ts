@@ -69,3 +69,47 @@ describe("riskReasons", () => {
     expect(riskReasons({ paymentOverdue: false, daysSinceLastTraining: 1, cycleEndsInDays: 30, hasActiveWorkout: true })).toHaveLength(0);
   });
 });
+
+describe("renovação = fim do contrato, não do ciclo", () => {
+  const base = { baseStatus: "active", hasAnamnesis: true, hasAssessment: true, hasActiveWorkout: true, daysSinceLastTraining: 1 };
+
+  it("ciclo vencendo com contrato longe do fim não vira renovação", async () => {
+    expect(deriveStudentStatus({ ...base, cycleEndsInDays: 0, contractEndsInDays: 29 })).toBe("ativo");
+    expect(deriveStudentStatus({ ...base, cycleEndsInDays: 4, contractEndsInDays: 88 })).toBe("ativo");
+  });
+
+  it("contrato dentro do aviso ou vencido vira renovação, com motivo do contrato", () => {
+    expect(deriveStudentStatus({ ...base, cycleEndsInDays: 20, contractEndsInDays: 5 })).toBe("renovacao");
+    expect(deriveStudentStatus({ ...base, contractEndsInDays: -3 })).toBe("renovacao");
+    expect(riskReasons({ ...base, contractEndsInDays: 5 })).toContain("Contrato vence em 5 dias");
+    expect(riskReasons({ ...base, contractEndsInDays: 0 })).toContain("Contrato vence hoje");
+    expect(riskReasons({ ...base, contractEndsInDays: -2 })).toContain("Contrato vencido");
+  });
+
+  it("sem contrato informado mantém o comportamento antigo pelo ciclo", () => {
+    expect(deriveStudentStatus({ ...base, cycleEndsInDays: 0 })).toBe("renovacao");
+  });
+});
+
+describe("studentsWithOverduePayments", () => {
+  it("só ignora a cobrança vencida quando a mesma obrigação foi paga depois", async () => {
+    const { studentsWithOverduePayments } = await import("./studentStatus");
+    const overdue = studentsWithOverduePayments([
+      // Checkout abandonado do plano A e pago em seguida no mesmo plano: não é atraso.
+      { student_id: "pagou-mesmo-plano", status: "OVERDUE", due_date: "2026-11-17", created_at: "2026-11-17T10:00:00Z", plan_id: "plano-a" },
+      { student_id: "pagou-mesmo-plano", status: "RECEIVED", created_at: "2026-11-17T10:05:00Z", plan_id: "plano-a", enrollment_id: "mat-1" },
+      // Parcela de outra matrícula paga depois não esconde a dívida antiga.
+      { student_id: "pagou-outra", status: "OVERDUE", due_date: "2026-11-01", created_at: "2026-11-01T10:00:00Z", enrollment_id: "mat-velha" },
+      { student_id: "pagou-outra", status: "RECEIVED", created_at: "2026-11-20T10:00:00Z", enrollment_id: "mat-nova" },
+      // Cobrança sem plano nem matrícula não tem como provar substituição.
+      { student_id: "sem-vinculo", status: "OVERDUE", due_date: "2026-08-27", created_at: "2026-08-27T10:00:00Z" },
+      { student_id: "sem-vinculo", status: "RECEIVED", created_at: "2026-09-01T10:00:00Z", plan_id: "plano-b", enrollment_id: "mat-2" },
+      { student_id: "mesma-matricula", status: "OVERDUE", due_date: "2026-11-01", created_at: "2026-11-01T10:00:00Z", enrollment_id: "mat-3" },
+      { student_id: "mesma-matricula", status: "CONFIRMED", created_at: "2026-11-03T10:00:00Z", enrollment_id: "mat-3" },
+      { student_id: "estornado", status: "REFUNDED", due_date: "2026-11-01", created_at: "2026-11-01T10:00:00Z" },
+      { student_id: "no-prazo", status: "PENDING", due_date: "2026-12-20", created_at: "2026-12-10T10:00:00Z" },
+      { student_id: "pendente-vencido", status: "PENDING", due_date: "2026-12-05", created_at: "2026-12-01T10:00:00Z" },
+    ], "2026-12-10");
+    expect([...overdue].sort()).toEqual(["pagou-outra", "pendente-vencido", "sem-vinculo"]);
+  });
+});
