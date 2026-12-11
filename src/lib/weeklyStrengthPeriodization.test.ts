@@ -368,4 +368,14 @@ describe("ensureWeeklyPrescription without silent defaults", () => {
     const filled = ensureWeeklyPrescription({ sets: "4", reps: "6-8", rest: "90s", notes: "", weekly_prescription: [] } as never, INDIVIDUAL_WEEKLY_UI_VERSION);
     expect(filled.every((week) => week.sets === 4 && week.reps === "6-8")).toBe(true);
   });
+
+  it("keeps a cleared stored week empty instead of re-inheriting the exercise values", async () => {
+    const { ensureWeeklyPrescription, INDIVIDUAL_WEEKLY_UI_VERSION } = await import("./weeklyStrengthPeriodization");
+    const weeks = ensureWeeklyPrescription({
+      sets: "4", reps: "8", rest: "60s", notes: "",
+      weekly_prescription: [{ week: 1, sets: 0, reps: "" }],
+    } as never, INDIVIDUAL_WEEKLY_UI_VERSION);
+    expect(weeks[0]).toMatchObject({ week: 1, sets: 0, reps: "" });
+    expect(weeks[1]).toMatchObject({ week: 2, sets: 4, reps: "8" });
+  });
 });
