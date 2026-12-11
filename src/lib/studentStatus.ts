@@ -44,6 +44,42 @@ export interface StudentSignals {
   daysSinceLastTraining?: number | null;
   paymentOverdue?: boolean;
   cycleEndsInDays?: number | null;    // dias até o fim do ciclo (negativo = vencido)
+  /** Dias até o fim do contrato (matrícula). Quando informado, só ele decide "renovação":
+   * o fim de um ciclo de treino com contrato vigente é troca de ciclo, não renovação de plano. */
+  contractEndsInDays?: number | null;
+}
+
+const PAID_PAYMENT_STATUSES = new Set(["CONFIRMED", "RECEIVED", "RECEIVED_IN_CASH"]);
+
+/**
+ * Alunos com cobrança realmente em atraso: vencida (OVERDUE, ou PENDING com vencimento
+ * passado) e sem nenhum pagamento confirmado criado depois dela. Checkouts abandonados
+ * de quem pagou em seguida e cobranças estornadas não contam como atraso.
+ */
+export function studentsWithOverduePayments(
+  payments: Array<{ student_id: string; status: string | null; due_date?: string | null; created_at?: string | null }>,
+  today: string,
+): Set<string> {
+  const lastPaidAt = new Map<string, string>();
+  for (const payment of payments) {
+    if (!PAID_PAYMENT_STATUSES.has(String(payment.status))) continue;
+    const at = payment.created_at || "";
+    if (at > (lastPaidAt.get(payment.student_id) || "")) lastPaidAt.set(payment.student_id, at);
+  }
+  const overdue = new Set<string>();
+  for (const payment of payments) {
+    const status = String(payment.status);
+    const late = status === "OVERDUE" || (status === "PENDING" && !!payment.due_date && payment.due_date < today);
+    if (!late) continue;
+    const paidAfter = lastPaidAt.get(payment.student_id);
+    if (paidAfter && paidAfter > (payment.created_at || "")) continue;
+    overdue.add(payment.student_id);
+  }
+  return overdue;
+}
+
+function renewalDays(s: StudentSignals) {
+  return "contractEndsInDays" in s ? s.contractEndsInDays : s.cycleEndsInDays;
 }
 
 /**
@@ -60,11 +96,12 @@ export function deriveStudentStatus(s: StudentSignals, policy: RiskPolicy = DEFA
 
   // Já ativo — checa sinais de risco / renovação.
   if (s.baseStatus === "awaiting_renewal") return "renovacao";
-  if (typeof s.cycleEndsInDays === "number" && s.cycleEndsInDays <= 0) return "renovacao";
+  const renewalInDays = renewalDays(s);
+  if (typeof renewalInDays === "number" && renewalInDays <= 0) return "renovacao";
 
   if (s.paymentOverdue) return "risco";
   if (typeof s.daysSinceLastTraining === "number" && s.daysSinceLastTraining >= policy.risk_no_workout_days) return "risco";
-  if (typeof s.cycleEndsInDays === "number" && s.cycleEndsInDays <= policy.renewal_notice_days) return "renovacao";
+  if (typeof renewalInDays === "number" && renewalInDays <= policy.renewal_notice_days) return "renovacao";
 
   return "ativo";
 }
@@ -75,6 +112,8 @@ export function riskReasons(s: StudentSignals, policy: RiskPolicy = DEFAULT_COMP
   if (s.paymentOverdue) reasons.push("Pagamento em atraso");
   if (typeof s.daysSinceLastTraining === "number" && s.daysSinceLastTraining >= policy.risk_no_workout_days)
     reasons.push(`Sem treinar há ${s.daysSinceLastTraining} dias`);
+  if (typeof s.contractEndsInDays === "number" && s.contractEndsInDays <= policy.renewal_notice_days)
+    reasons.push(s.contractEndsInDays < 0 ? "Contrato vencido" : s.contractEndsInDays === 0 ? "Contrato vence hoje" : `Contrato vence em ${s.contractEndsInDays} dias`);
   if (typeof s.cycleEndsInDays === "number" && s.cycleEndsInDays <= policy.renewal_notice_days)
     reasons.push(s.cycleEndsInDays <= 0 ? "Ciclo vencido" : `Ciclo vence em ${s.cycleEndsInDays} dias`);
   if (!s.hasActiveWorkout) reasons.push("Sem treino ativo");
