@@ -137,7 +137,10 @@ export function PreRegistrationDetails({
     );
   }
 
-  const canEdit = Boolean(onSave && data.recordId);
+  const canEdit = Boolean(onSave && data.recordId && data.source !== "intercycle");
+  // A student with only a between-cycles anamnesis has no anamnesis record to hold
+  // notes; those notes are kept on the student's own record instead of being locked.
+  const canEditNotes = canEdit || Boolean(onSave && data.source === "intercycle" && data.effectiveScope?.studentId);
   const visibleAnswers = !editing && data.intercycleAnswers
     ? applyIntercycleFields(data.answers, data.intercycleAnswers)
     : editableAnswers;
@@ -340,7 +343,7 @@ export function PreRegistrationDetails({
         <div className={cn("rounded-xl border border-primary/15 bg-primary/5 p-2.5", compact && "col-span-2")}>
           <div className="flex items-center justify-between gap-2">
             <label htmlFor={`student-notes-${data.recordId}`} className="text-eyebrow text-muted-foreground">Notas</label>
-            {canEdit && notesChanged && !editing && (
+            {canEditNotes && notesChanged && !editing && (
               <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={saveNotes} disabled={saving}>
                 <Save className="mr-1 h-3.5 w-3.5" />Salvar
               </Button>
@@ -351,7 +354,7 @@ export function PreRegistrationDetails({
             value={notesDraft}
             onChange={(event) => setNotesDraft(event.target.value)}
             placeholder="Anotações internas sobre o aluno..."
-            disabled={!canEdit || saving}
+            disabled={!canEditNotes || saving}
             className="mt-1 min-h-12 resize-y bg-background/80 text-xs"
           />
         </div>
