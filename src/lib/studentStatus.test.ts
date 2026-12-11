@@ -92,17 +92,24 @@ describe("renovação = fim do contrato, não do ciclo", () => {
 });
 
 describe("studentsWithOverduePayments", () => {
-  it("ignora checkout abandonado pago depois, estorno e pendência ainda no prazo", async () => {
+  it("só ignora a cobrança vencida quando a mesma obrigação foi paga depois", async () => {
     const { studentsWithOverduePayments } = await import("./studentStatus");
     const overdue = studentsWithOverduePayments([
-      { student_id: "pagou-depois", status: "OVERDUE", due_date: "2026-11-17", created_at: "2026-11-17T10:00:00Z" },
-      { student_id: "pagou-depois", status: "RECEIVED", due_date: "2026-11-17", created_at: "2026-11-17T10:05:00Z" },
+      // Checkout abandonado do plano A e pago em seguida no mesmo plano: não é atraso.
+      { student_id: "pagou-mesmo-plano", status: "OVERDUE", due_date: "2026-11-17", created_at: "2026-11-17T10:00:00Z", plan_id: "plano-a" },
+      { student_id: "pagou-mesmo-plano", status: "RECEIVED", created_at: "2026-11-17T10:05:00Z", plan_id: "plano-a", enrollment_id: "mat-1" },
+      // Parcela de outra matrícula paga depois não esconde a dívida antiga.
+      { student_id: "pagou-outra", status: "OVERDUE", due_date: "2026-11-01", created_at: "2026-11-01T10:00:00Z", enrollment_id: "mat-velha" },
+      { student_id: "pagou-outra", status: "RECEIVED", created_at: "2026-11-20T10:00:00Z", enrollment_id: "mat-nova" },
+      // Cobrança sem plano nem matrícula não tem como provar substituição.
+      { student_id: "sem-vinculo", status: "OVERDUE", due_date: "2026-08-27", created_at: "2026-08-27T10:00:00Z" },
+      { student_id: "sem-vinculo", status: "RECEIVED", created_at: "2026-09-01T10:00:00Z", plan_id: "plano-b", enrollment_id: "mat-2" },
+      { student_id: "mesma-matricula", status: "OVERDUE", due_date: "2026-11-01", created_at: "2026-11-01T10:00:00Z", enrollment_id: "mat-3" },
+      { student_id: "mesma-matricula", status: "CONFIRMED", created_at: "2026-11-03T10:00:00Z", enrollment_id: "mat-3" },
       { student_id: "estornado", status: "REFUNDED", due_date: "2026-11-01", created_at: "2026-11-01T10:00:00Z" },
       { student_id: "no-prazo", status: "PENDING", due_date: "2026-12-20", created_at: "2026-12-10T10:00:00Z" },
-      { student_id: "atrasado", status: "OVERDUE", due_date: "2026-12-01", created_at: "2026-12-01T10:00:00Z" },
-      { student_id: "atrasado", status: "RECEIVED", due_date: "2026-11-01", created_at: "2026-11-01T10:00:00Z" },
       { student_id: "pendente-vencido", status: "PENDING", due_date: "2026-12-05", created_at: "2026-12-01T10:00:00Z" },
     ], "2026-12-10");
-    expect([...overdue].sort()).toEqual(["atrasado", "pendente-vencido"]);
+    expect([...overdue].sort()).toEqual(["pagou-outra", "pendente-vencido", "sem-vinculo"]);
   });
 });

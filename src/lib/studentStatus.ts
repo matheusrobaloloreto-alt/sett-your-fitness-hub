@@ -51,29 +51,39 @@ export interface StudentSignals {
 
 const PAID_PAYMENT_STATUSES = new Set(["CONFIRMED", "RECEIVED", "RECEIVED_IN_CASH"]);
 
+type PaymentLike = {
+  student_id: string; status: string | null; due_date?: string | null; created_at?: string | null;
+  enrollment_id?: string | null; plan_id?: string | null; renewal_of_enrollment_id?: string | null;
+};
+
+/** A paid charge only replaces an overdue one when it settles the same obligation. */
+function settlesSameObligation(overdue: PaymentLike, paid: PaymentLike) {
+  if (overdue.enrollment_id) return paid.enrollment_id === overdue.enrollment_id;
+  if (overdue.renewal_of_enrollment_id) return paid.renewal_of_enrollment_id === overdue.renewal_of_enrollment_id;
+  // Unlinked checkout attempt: replaced only by a later paid checkout for the same plan.
+  return !!overdue.plan_id && paid.plan_id === overdue.plan_id;
+}
+
 /**
  * Alunos com cobrança realmente em atraso: vencida (OVERDUE, ou PENDING com vencimento
- * passado) e sem nenhum pagamento confirmado criado depois dela. Checkouts abandonados
- * de quem pagou em seguida e cobranças estornadas não contam como atraso.
+ * passado) e sem pagamento confirmado posterior da MESMA obrigação (mesma matrícula,
+ * mesma renovação ou, para checkout sem matrícula, mesmo plano). Um pagamento de outra
+ * cobrança não esconde a dívida; estornos não contam como atraso.
  */
-export function studentsWithOverduePayments(
-  payments: Array<{ student_id: string; status: string | null; due_date?: string | null; created_at?: string | null }>,
-  today: string,
-): Set<string> {
-  const lastPaidAt = new Map<string, string>();
+export function studentsWithOverduePayments(payments: PaymentLike[], today: string): Set<string> {
+  const paidByStudent = new Map<string, PaymentLike[]>();
   for (const payment of payments) {
     if (!PAID_PAYMENT_STATUSES.has(String(payment.status))) continue;
-    const at = payment.created_at || "";
-    if (at > (lastPaidAt.get(payment.student_id) || "")) lastPaidAt.set(payment.student_id, at);
+    paidByStudent.set(payment.student_id, [...(paidByStudent.get(payment.student_id) || []), payment]);
   }
   const overdue = new Set<string>();
   for (const payment of payments) {
     const status = String(payment.status);
     const late = status === "OVERDUE" || (status === "PENDING" && !!payment.due_date && payment.due_date < today);
     if (!late) continue;
-    const paidAfter = lastPaidAt.get(payment.student_id);
-    if (paidAfter && paidAfter > (payment.created_at || "")) continue;
-    overdue.add(payment.student_id);
+    const replaced = (paidByStudent.get(payment.student_id) || []).some((paid) =>
+      (paid.created_at || "") > (payment.created_at || "") && settlesSameObligation(payment, paid));
+    if (!replaced) overdue.add(payment.student_id);
   }
   return overdue;
 }

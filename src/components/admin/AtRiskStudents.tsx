@@ -87,7 +87,7 @@ export function AtRiskStudents({ readOnly = false, routePrefix = "admin" }: { re
       if (ids.length === 0) { setRows([]); setLoading(false); return; }
 
       const results = await Promise.all([
-        supabase.from("payments").select("student_id, status, due_date, created_at").in("student_id", ids),
+        supabase.from("payments").select("student_id, status, due_date, created_at, enrollment_id, plan_id, renewal_of_enrollment_id").in("student_id", ids),
         supabase.from("workout_sessions").select("student_id, completed_at").in("student_id", ids).eq("status", "completed"),
         supabase.from("whatsapp_chats").select("id, student_id").in("student_id", ids),
         supabase.from("training_cycles").select("id, enrollment_id, student_id, company_id, cycle_number, start_date, end_date, status, superseded_by_cycle_id, prescription_cleared_at, prescribed_offline_at").in("student_id", ids).eq("company_id", effectiveCompanyId),
