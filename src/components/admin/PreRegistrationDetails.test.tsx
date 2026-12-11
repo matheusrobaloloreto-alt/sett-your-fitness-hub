@@ -73,4 +73,21 @@ describe("PreRegistrationDetails", () => {
     expect(text.indexOf("Metas com os treinos")).toBeLessThan(text.indexOf("Semana de treinos"));
     expect(text.indexOf("Dor atual")).toBeLessThan(text.indexOf("Profissão"));
   });
+
+  it("lets staff edit notes when the student only has the between-cycles anamnesis", async () => {
+    const onSave = vi.fn(async (next: PreRegistrationData) => next);
+    render(<PreRegistrationDetails data={{
+      source: "intercycle", answers: {}, budgetRange: null, preferredContactPeriod: null, submittedAt: null,
+      manualNotes: "", intercycleAnswers: { prescription_evaluation: "better", goals_continue: true },
+      effectiveScope: { companyId: "company-1", studentId: "student-1" },
+    }} onSave={onSave} />);
+    const notes = screen.getByPlaceholderText("Anotações internas sobre o aluno...");
+    expect(notes).not.toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Editar anamnese" })).toBeNull();
+    fireEvent.change(notes, { target: { value: "Ligar para revisar a rotina." } });
+    fireEvent.click(screen.getByRole("button", { name: "Salvar" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      source: "intercycle", manualNotes: "Ligar para revisar a rotina.", editedFields: [],
+    })));
+  });
 });

@@ -2331,6 +2331,8 @@ export default function StudentDetail() {
             onSave={async (next) => {
               const updated = await updateStudentPreRegistration(next);
               setPreRegistration(updated);
+              // Intercycle-only students keep their notes on the student record ("Observações").
+              if (updated.source === "intercycle") setStudent((prev) => prev ? { ...prev, notes: updated.manualNotes || null } : prev);
               return updated;
             }}
           />

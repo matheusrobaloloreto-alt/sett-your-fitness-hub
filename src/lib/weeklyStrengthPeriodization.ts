@@ -152,7 +152,10 @@ export function ensureWeeklyPrescription(
   return Array.from({ length: 6 }, (_, index) => {
     const week = index + 1;
     const current = stored.find((item) => Number(item.week) === week);
-    const sets = Number(current?.sets) || Number.parseInt(exercise.sets, 10) || 3;
+    // No silent 3x12: an unfilled week stays empty so the save gate makes the coach fill it.
+    // A stored week is authoritative even when cleared (0 / ""); only a week that was never
+    // stored inherits the exercise-level values, so clearing a field never repopulates it.
+    const sets = current ? Number(current.sets) || 0 : Number.parseInt(exercise.sets, 10) || 0;
     const inheritedSetTypes = uiVersion === INDIVIDUAL_WEEKLY_UI_VERSION
       ? (current?.set_types?.length ? current.set_types : exercise.set_types)
       : (current?.set_types || exercise.set_types);
@@ -160,7 +163,7 @@ export function ensureWeeklyPrescription(
       week,
       block: week <= 2 ? "base" : week <= 4 ? "acumulacao" : "intensificacao",
       sets,
-      reps: String(current?.reps || exercise.reps || "12"),
+      reps: current ? String(current.reps ?? "") : String(exercise.reps || ""),
       rir: String(current?.rir || ""),
       rest_seconds: current?.rest_seconds != null && Number.isFinite(Number(current.rest_seconds))
         ? Number(current.rest_seconds) : baseRest,
@@ -170,7 +173,7 @@ export function ensureWeeklyPrescription(
       method_seconds: current?.method_seconds !== undefined ? current.method_seconds : exercise.method_seconds ?? null,
       method_reason: current?.method_reason ?? null,
       set_types: uiVersion === INDIVIDUAL_WEEKLY_UI_VERSION
-        ? weeklySetTypesForSets(inheritedSetTypes, sets)
+        ? (sets > 0 ? weeklySetTypesForSets(inheritedSetTypes, sets) : [])
         : sanitizeSetTypes(inheritedSetTypes) || [],
       instruction: String(current?.instruction || exercise.notes || "Siga a orientação do professor."),
     };

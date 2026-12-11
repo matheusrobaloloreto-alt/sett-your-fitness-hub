@@ -174,3 +174,29 @@ describe("canonical staff editing round trip", () => {
     expect(canonicalPreRegistrationData(state.row)?.answers).toMatchObject({ injuries: "Histórico revisto", current_pain: "joelho EVA 8" });
   });
 });
+
+describe("notes for a student with only the between-cycles anamnesis", () => {
+  beforeEach(() => { state.updates = []; state.row = { id: "synthetic" }; state.rejectRevision = false; });
+  const intercycleOnly: PreRegistrationData = {
+    source: "intercycle", answers: {}, budgetRange: null, preferredContactPeriod: null, submittedAt: null,
+    manualNotes: "  Ajustar carga do agachamento.  ",
+    effectiveScope: { companyId: "company-1", studentId: "student-1" },
+  };
+
+  it("saves the notes on the student record instead of refusing", async () => {
+    const saved = await updateStudentPreRegistration(intercycleOnly);
+    expect(state.updates).toEqual([{ table: "students", payload: { notes: "Ajustar carga do agachamento." } }]);
+    expect(saved.manualNotes).toBe("Ajustar carga do agachamento.");
+  });
+
+  it("refuses answer edits and an unknown student without writing", async () => {
+    await expect(updateStudentPreRegistration({ ...intercycleOnly, editedFields: ["objective"] })).rejects.toThrow(/só as notas/);
+    await expect(updateStudentPreRegistration({ ...intercycleOnly, effectiveScope: undefined })).rejects.toThrow(/Aluno não identificado/);
+    expect(state.updates).toEqual([]);
+  });
+
+  it("reports a write that could not be confirmed", async () => {
+    state.rejectRevision = true;
+    await expect(updateStudentPreRegistration(intercycleOnly)).rejects.toThrow(/confirmar/);
+  });
+});
