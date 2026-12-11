@@ -358,3 +358,14 @@ describe("weekly strength periodization resolver", () => {
     });
   });
 });
+
+describe("ensureWeeklyPrescription without silent defaults", () => {
+  it("leaves unfilled weeks empty instead of inventing 3x12", async () => {
+    const { ensureWeeklyPrescription, INDIVIDUAL_WEEKLY_UI_VERSION } = await import("./weeklyStrengthPeriodization");
+    const weeks = ensureWeeklyPrescription({ sets: "", reps: "", rest: "60s", notes: "", weekly_prescription: [] } as never, INDIVIDUAL_WEEKLY_UI_VERSION);
+    expect(weeks).toHaveLength(6);
+    expect(weeks.every((week) => week.sets === 0 && week.reps === "" && week.set_types?.length === 0)).toBe(true);
+    const filled = ensureWeeklyPrescription({ sets: "4", reps: "6-8", rest: "90s", notes: "", weekly_prescription: [] } as never, INDIVIDUAL_WEEKLY_UI_VERSION);
+    expect(filled.every((week) => week.sets === 4 && week.reps === "6-8")).toBe(true);
+  });
+});
