@@ -8,7 +8,9 @@ import { createPlansLink, draftCompanyEventSequence, isRenewalOverdue, openStude
 import { OPEN_ENROLLMENT_STATUSES } from "./studentRoster";
 import { sameRenewalRecipient } from "./whatsappChatRequest";
 
-export type RenewalPeriod = "currentMonth" | "previousMonth" | "all";
+// "attention" (the default) = already overdue + due within the company's notice
+// window, regardless of calendar month, so nobody late hides behind a month filter.
+export type RenewalPeriod = "attention" | "currentMonth" | "previousMonth" | "all";
 
 // Postgres JSON timestamps carry up to six decimal places. Parse the zone and
 // whole second separately so Date never truncates the fractional tie-break.
@@ -48,6 +50,7 @@ export function dashboardRenewalsForPeriod(
   contracts: DashboardRenewalRow[],
   period: RenewalPeriod,
   today: string,
+  noticeDays = 7,
 ) {
   const businessToday = parseISO(today);
   const month = period === "previousMonth"
@@ -66,10 +69,13 @@ export function dashboardRenewalsForPeriod(
   for (const { contract } of ordered) {
     if (!currentByStudent.has(contract.student_id)) currentByStudent.set(contract.student_id, contract);
   }
+  const byMonth = period === "currentMonth" || period === "previousMonth";
   return Array.from(currentByStudent.values()).flatMap(contract => {
-    if (!contract.end_date || (period !== "all" && contract.end_date.slice(0, 7) !== month)) return [];
+    if (!contract.end_date || (byMonth && contract.end_date.slice(0, 7) !== month)) return [];
     const daysLeft = differenceInCalendarDays(parseISO(contract.end_date), businessToday);
-    return Number.isFinite(daysLeft) ? [{ contract, daysLeft }] : [];
+    if (!Number.isFinite(daysLeft)) return [];
+    if (period === "attention" && daysLeft > Math.max(0, noticeDays)) return [];
+    return [{ contract, daysLeft }];
   }).sort((a, b) => a.daysLeft - b.daysLeft || compareIds(a.contract.id, b.contract.id));
 }
 
