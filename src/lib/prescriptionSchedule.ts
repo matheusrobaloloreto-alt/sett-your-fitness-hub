@@ -433,6 +433,19 @@ export function selectPrescriptionEnrollment<T extends PrescriptionEnrollment>(
 }
 
 /**
+ * Matrícula a renovar quando todo contrato aberto do aluno já terminou. Devolve null se
+ * houver contrato aberto sem fim definido, vigente ou futuro (já renovado). Com mais de um
+ * vencido, usa a mesma prioridade do card de Renovações e do checkout.
+ */
+export function selectExpiredEnrollment<T extends PrescriptionEnrollment>(enrollments: T[], today: string): T | null {
+  const priority = ["active", "awaiting_training", "awaiting_renewal"];
+  const open = enrollments.filter(enrollment => priority.includes(enrollment.status));
+  if (!open.length || open.some(enrollment => !enrollment.end_date || enrollment.end_date.slice(0, 10) >= today)) return null;
+  return [...open].sort((a, b) => priority.indexOf(a.status) - priority.indexOf(b.status)
+    || String(b.created_at || "").localeCompare(String(a.created_at || "")))[0];
+}
+
+/**
  * Ciclos legados podem ter sido recriados com números maiores e datas
  * sobrepostas. Mantém a ordem cronológica materializada e ignora qualquer
  * bloco que recomece antes do término do bloco anterior.
