@@ -182,6 +182,15 @@ describe('mounted selector destinations and persistence', () => {
  };
  const choose = (name: string) => fireEvent.mouseDown(screen.getByRole('tab', {name}), {button:0, ctrlKey:false});
  const closeLibrary = (dialog: HTMLElement) => fireEvent.click(within(dialog).getByRole('button', {name:/Ver treino completo/}));
+ // jsdom has no scrollIntoView; the save gate scrolls to the empty exercise.
+ Element.prototype.scrollIntoView ??= vi.fn();
+ // New exercises start empty (no silent 3x12): fill every flagged sets/reps field.
+ const fillEmptySetsReps = (sets = '3', reps = '12') => {
+   const inputs = Array.from(document.querySelectorAll<HTMLInputElement>('input[aria-invalid="true"]'));
+   expect(inputs.length).toBeGreaterThan(0);
+   inputs.forEach((input) => fireEvent.change(input, {target:{value: input.type === 'number' ? sets : reps}}));
+   expect(document.querySelectorAll('input[aria-invalid="true"]')).toHaveLength(0);
+ };
  const add = async (dialog: HTMLElement, name: string) => {
    const watch = within(dialog).getByRole('button', {name:'Assistir '+name});
    const card = watch.parentElement!;
@@ -204,6 +213,7 @@ describe('mounted selector destinations and persistence', () => {
    act(() => { fireEvent.click(button); fireEvent.click(button); });
    expect(within(dialog).getByText('2 exercício(s) no treino')).toBeInTheDocument();
    closeLibrary(dialog);
+   fillEmptySetsReps();
    await act(async()=>{fireEvent.click(saveButton());});
    expect(screen.getByText('Save confirmado QA'), JSON.stringify(mocks.toast.mock.calls)).toBeInTheDocument();
    const payload = mocks.rpc.mock.calls.find(([name]) => name === 'replace_cycle_workout_revision')![1].p_workouts;
@@ -262,12 +272,26 @@ describe('mounted selector destinations and persistence', () => {
    const exported = mocks.libraryProps.mock.calls.at(-1)![0].workouts;
    expect(JSON.stringify(exported)).not.toContain('clientKey');
    expect(exported[3].title).toBe('Nova sessão QA');
+   // The new exercise shows empty week fields instead of a faded 3/12 that looks filled.
+   expect(exported[3].exercises[0]).toMatchObject({sets:'',reps:''});
+   await act(async()=>{fireEvent.click(saveButton());});
+   expect(screen.queryByText('Save confirmado QA')).toBeNull();
+   expect(mocks.rpc.mock.calls.some(([name]) => name === 'replace_cycle_workout_revision')).toBe(false);
+   expect(mocks.toast).toHaveBeenCalledWith(expect.objectContaining({
+     title:'Faltam séries ou repetições',
+     description: expect.stringContaining('three (Nova sessão QA) está sem séries e repetições nas semanas 1, 2, 3, 4, 5, 6'),
+   }));
+   fillEmptySetsReps('4', '8-10');
+   fireEvent.click(screen.getByRole('button',{name:/Copiar para outra semana/}));
+   for (const week of [2,3,4,5,6]) fireEvent.click(await screen.findByRole('checkbox',{name:`Semana ${week}`}));
+   fireEvent.click(screen.getByRole('button',{name:'Aplicar cópia'}));
    await act(async()=>{fireEvent.click(saveButton());});
    expect(screen.getByText('Save confirmado QA'), JSON.stringify(mocks.toast.mock.calls)).toBeInTheDocument();
    const payload = mocks.rpc.mock.calls.find(([name]) => name === 'replace_cycle_workout_revision')![1].p_workouts;
    expect(payload[3].title).toBe('Nova sessão QA');
-   expect(payload[3].exercises[0]).toMatchObject({exercise_name:'three',sets:'3',reps:'12',rest:'60s'});
+   expect(payload[3].exercises[0]).toMatchObject({exercise_name:'three',sets:'4',reps:'8-10',rest:'60s'});
    expect(payload[3].exercises[0].weekly_prescription).toHaveLength(6);
+   expect(payload[3].exercises[0].weekly_prescription.every((week: Row) => week.sets === 4 && week.reps === '8-10')).toBe(true);
    expect(JSON.stringify(payload)).not.toContain('clientKey');
  }, 30000);
  it('mounted private preview signs only with current authorization and ignores a result after route change', async () => {
@@ -332,6 +356,7 @@ describe('mounted selector destinations and persistence', () => {
    expect(mocks.sign).not.toHaveBeenCalled();
    expect(nonVolumeRpcNames()).toEqual([]);
    fireEvent.click(within(video).getByRole('button',{name:'Close'}));
+   fillEmptySetsReps();
    await act(async()=>{fireEvent.click(saveButton());});
    expect(screen.getByText('Save confirmado QA')).toBeInTheDocument();
    const saved = JSON.parse(JSON.stringify(mocks.rpc.mock.calls.find(([name])=>name === 'replace_cycle_workout_revision')![1].p_workouts));

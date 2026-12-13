@@ -40,6 +40,8 @@ export interface WorkoutSaveIssue {
   exerciseIndex?: number;
   workoutTitle?: string;
   exerciseName?: string;
+  /** First week missing data, for weekly prescriptions. */
+  week?: number;
 }
 
 export interface WorkoutSaveRepair {
@@ -272,6 +274,72 @@ export function issuesFromPrescriptionValidation(result: PrescriptionValidationL
     });
   }
 
+  return issues;
+}
+
+export function isFilledSets(value: unknown) {
+  const sets = Number.parseInt(String(value ?? "").trim(), 10);
+  return Number.isFinite(sets) && sets > 0;
+}
+
+export function isFilledReps(value: unknown) {
+  const reps = String(value ?? "").trim();
+  return reps !== "" && !/^0+$/.test(reps);
+}
+
+export interface SetsRepsDraftWorkout {
+  title?: string | null;
+  exercises?: Array<{ exercise_name?: string | null; sets?: unknown; reps?: unknown }>;
+}
+
+export type WeeklySetsRepsResolver = (
+  exercise: NonNullable<SetsRepsDraftWorkout["exercises"]>[number],
+  workoutIndex: number,
+  exerciseIndex: number,
+) => Array<{ week: number; sets: unknown; reps: unknown }> | null;
+
+/**
+ * Coaches used to read a faded "3"/"12" placeholder as a filled value and publish
+ * exercises without sets or reps. Every exercise (and every week, when the
+ * prescription is weekly) must carry both before the draft can be saved.
+ */
+export function missingSetsOrRepsIssues(
+  workouts: SetsRepsDraftWorkout[],
+  weeksFor: WeeklySetsRepsResolver = () => null,
+): WorkoutSaveIssue[] {
+  const issues: WorkoutSaveIssue[] = [];
+  workouts.forEach((workout, workoutIndex) => {
+    const workoutTitle = String(workout.title || "").trim() || `Treino ${workoutIndex + 1}`;
+    (workout.exercises || []).forEach((exercise, exerciseIndex) => {
+      const exerciseName = String(exercise.exercise_name || "").trim() || `Exercício ${exerciseIndex + 1}`;
+      const weeks = weeksFor(exercise, workoutIndex, exerciseIndex);
+      const rows = weeks && weeks.length ? weeks : [{ week: 0, sets: exercise.sets, reps: exercise.reps }];
+      const missingSets = rows.filter((row) => !isFilledSets(row.sets));
+      const missingReps = rows.filter((row) => !isFilledReps(row.reps));
+      if (!missingSets.length && !missingReps.length) return;
+      const what = missingSets.length && missingReps.length
+        ? "séries e repetições"
+        : missingSets.length ? "séries" : "repetições";
+      const missingWeeks = [...new Set([...missingSets, ...missingReps].map((row) => row.week))]
+        .filter((week) => week > 0)
+        .sort((a, b) => a - b);
+      const where = missingWeeks.length
+        ? missingWeeks.length === 1 ? ` na semana ${missingWeeks[0]}` : ` nas semanas ${missingWeeks.join(", ")}`
+        : "";
+      issues.push({
+        severity: "blocker",
+        code: "missing_sets_or_reps",
+        source: "prescricao",
+        message: `${exerciseName} (${workoutTitle}) está sem ${what}${where}.`,
+        recommendation: "Preencha séries e repetições: o aluno recebe exatamente o que estiver no campo.",
+        workoutIndex,
+        exerciseIndex,
+        workoutTitle,
+        exerciseName,
+        ...(missingWeeks.length ? { week: missingWeeks[0] } : {}),
+      });
+    });
+  });
   return issues;
 }
 

@@ -144,7 +144,8 @@ export function canonicalPreRegistrationData(row: Record<string, unknown> | null
 }
 
 export async function updateStudentPreRegistration(data: PreRegistrationData): Promise<PreRegistrationData> {
-  if (!data.recordId || data.source === "intercycle") throw new Error("Registro da anamnese não identificado.");
+  if (data.source === "intercycle") return updateIntercycleOnlyNotes(data);
+  if (!data.recordId) throw new Error("Registro da anamnese não identificado.");
   if (data.intercycleGoalNeedsReview && data.editedFields?.includes("objective")) {
     const objective = classifiedAnamnesisObjective(data.answers.objective);
     if (!objective) throw new Error("Classifique o objetivo como força, hipertrofia, emagrecimento, recomposição, performance ou saúde.");
@@ -279,6 +280,31 @@ export async function loadStudioPreRegistrationFallback(
   });
 }
 
+// Students who only answered the between-cycles form have no anamnesis or lead row,
+// so the "Notas" card reads and writes the student's own notes (same text as
+// "Observações" in the profile). Only notes are writable in this case.
+async function updateIntercycleOnlyNotes(data: PreRegistrationData): Promise<PreRegistrationData> {
+  const studentId = data.effectiveScope?.studentId;
+  const companyId = data.effectiveScope?.companyId;
+  if (!studentId || !companyId) throw new Error("Aluno não identificado para salvar as notas.");
+  if (data.editedFields?.length) throw new Error("Este aluno ainda não tem anamnese completa: só as notas podem ser editadas aqui.");
+  const manualNotes = data.manualNotes?.trim() || "";
+  const { data: saved, error } = await (supabase as any).from("students")
+    .update({ notes: manualNotes || null })
+    .eq("id", studentId).eq("company_id", companyId)
+    .select("id").maybeSingle();
+  if (error) throw new Error(error.message || "Não foi possível salvar as notas.");
+  if (!saved?.id) throw new Error("Não foi possível confirmar o salvamento das notas.");
+  return { ...data, manualNotes };
+}
+
+async function loadIntercycleOnlyNotes(db: any, scope: { studentId: string; companyId: string }) {
+  const { data, error } = await db.from("students").select("notes")
+    .eq("id", scope.studentId).eq("company_id", scope.companyId).maybeSingle();
+  if (error) throw new Error(error.message || "Falha ao carregar as notas do aluno.");
+  return String(data?.notes || "");
+}
+
 export async function loadStudentPreRegistration({
   studentId,
   companyId,
@@ -374,8 +400,10 @@ export async function loadStudentPreRegistration({
     });
   }
 
-  return intercycle ? withEffectiveAnswers({
+  if (!intercycle || !scope) return null;
+  return withEffectiveAnswers({
     source: "intercycle", answers: {}, budgetRange: null, preferredContactPeriod: null,
     submittedAt: String(intercycle.update.submitted_at ?? "") || null,
-  }) : null;
+    manualNotes: await loadIntercycleOnlyNotes(db, scope),
+  });
 }

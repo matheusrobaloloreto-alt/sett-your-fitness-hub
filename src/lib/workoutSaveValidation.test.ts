@@ -280,3 +280,30 @@ describe("workout save validation", () => {
     expect(result.map((workout) => workout.id)).toEqual([undefined, undefined, undefined]);
   });
 });
+
+describe("missingSetsOrRepsIssues", () => {
+  it("blocks an exercise left with empty sets or reps and names the week", async () => {
+    const { missingSetsOrRepsIssues, isFilledReps, isFilledSets } = await import("./workoutSaveValidation");
+    expect(isFilledSets("")).toBe(false);
+    expect(isFilledSets("0")).toBe(false);
+    expect(isFilledSets(3)).toBe(true);
+    expect(isFilledReps(" ")).toBe(false);
+    expect(isFilledReps("0")).toBe(false);
+    expect(isFilledReps("8-12")).toBe(true);
+    const issues = missingSetsOrRepsIssues([
+      { title: "Treino A", exercises: [
+        { exercise_name: "Agachamento", sets: "1", reps: "" },
+        { exercise_name: "Remada", sets: "3", reps: "12" },
+      ] },
+      { title: "Treino B", exercises: [{ exercise_name: "Supino", sets: "", reps: "" }] },
+    ], (exercise, workoutIndex) => workoutIndex === 1 ? [
+      { week: 1, sets: 4, reps: "8" }, { week: 2, sets: 0, reps: "8" }, { week: 3, sets: 4, reps: "" },
+    ] : null);
+    expect(issues.map((issue) => issue.message)).toEqual([
+      "Agachamento (Treino A) está sem repetições.",
+      "Supino (Treino B) está sem séries e repetições nas semanas 2, 3.",
+    ]);
+    expect(issues.every((issue) => issue.severity === "blocker" && issue.code === "missing_sets_or_reps")).toBe(true);
+    expect(issues[1]).toMatchObject({ workoutIndex: 1, exerciseIndex: 0, week: 2 });
+  });
+});

@@ -73,11 +73,15 @@ import {
 } from "@/lib/workoutTemplateDraft";
 import {
   hasBlockingSaveIssue,
+  isFilledReps,
+  isFilledSets,
+  missingSetsOrRepsIssues,
   issueFromPrescriptionValidationFailure,
   issuesFromPrescriptionValidation,
   type WorkoutSaveIssue,
   type WorkoutSaveRepair,
 } from "@/lib/workoutSaveValidation";
+import { cn } from "@/lib/utils";
 
 interface Exercise {
   id: string;
@@ -233,12 +237,14 @@ const updateWeeklyBlock = (
 ) => ensureWeeklyPrescription(exercise, uiVersion).map((item) => {
   if (item.week !== startWeek) return item;
   if (field === "sets") {
-    const sets = Math.max(1, Number.parseInt(value, 10) || 1);
+    // Clearing the field keeps it empty (0) instead of forcing 1 set; the save gate blocks it.
+    const parsed = Number.parseInt(value, 10);
+    const sets = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
     return {
       ...item,
       sets,
       set_types: uiVersion === INDIVIDUAL_WEEKLY_UI_VERSION
-        ? weeklySetTypesForSets(item.set_types, sets)
+        ? (sets > 0 ? weeklySetTypesForSets(item.set_types, sets) : [])
         : item.set_types,
     };
   }
@@ -286,6 +292,7 @@ function SetTypesEditor({
   label?: string;
   onChange: (setTypes: string[]) => void;
 }) {
+  if (!(sets > 0)) return null;
   const normalizedTypes = weeklySetTypesForSets(currentTypes, sets);
   return (
     <div className="space-y-1.5">
@@ -701,6 +708,7 @@ export default function WorkoutBuilder() {
     const name = (templateName || "").trim();
     if (!name) { toast({ title: "Dê um nome ao treino da biblioteca", variant: "destructive" }); return; }
     if (workouts.some((w) => !w.title)) { toast({ title: "Preencha o título de todos os treinos", variant: "destructive" }); return; }
+    if (blockMissingSetsOrReps()) return;
     if (!templateCompanyId || !user?.id || tplId === "new") {
       toast({ title: "Selecione uma empresa e use Salvar na biblioteca", variant: "destructive" });
       return;
@@ -1034,8 +1042,8 @@ export default function WorkoutBuilder() {
           video_url: ex.video_url,
           video_path: ex.video_path,
           youtube_video_id: ex.youtube_video_id ?? null,
-          sets: "3",
-          reps: "12",
+          sets: "",
+          reps: "",
           rest: "60s",
           notes: "",
           weekly_prescription: [],
@@ -1126,6 +1134,10 @@ export default function WorkoutBuilder() {
   const focusSaveIssue = (issue: WorkoutSaveIssue, openLibrary = true) => {
     const workoutIndex = issue.workoutIndex ?? 0;
     setActiveTab(workoutsRef.current[workoutIndex]?.clientKey || "");
+    // Missing sets/reps are fixed in the exercise card itself, not by swapping the exercise.
+    const goesToExercise = issue.code === "missing_sets_or_reps";
+    if (goesToExercise && issue.week) setEditingWeekStart(issue.week);
+    openLibrary = openLibrary && !goesToExercise;
     if (openLibrary && issue.exerciseName) {
       setLibSearch(issue.exerciseName);
       setLibraryOpen(true);
@@ -1133,7 +1145,7 @@ export default function WorkoutBuilder() {
       setLibraryOpen(false);
     }
     window.setTimeout(() => {
-      const selector = openLibrary
+      const selector = openLibrary || goesToExercise
         ? issue.exerciseIndex !== undefined
           ? `[data-workout-exercise-anchor="${workoutIndex}-${issue.exerciseIndex}"]`
           : `[data-workout-title-anchor="${workoutIndex}"]`
@@ -1151,6 +1163,24 @@ export default function WorkoutBuilder() {
     }
   };
 
+  const blockMissingSetsOrReps = () => {
+    const issues = missingSetsOrRepsIssues(workouts, (exercise) => {
+      const version = individualWeeklyUiVersionForExercise(exercise as WorkoutExercise, weeklyPrescriptionMode);
+      return version ? ensureWeeklyPrescription(exercise as WorkoutExercise, version) : null;
+    });
+    if (issues.length === 0) return false;
+    setSaveIssues(issues);
+    setSaveRepairs([]);
+    const first = issues[0];
+    toast({
+      title: "Faltam séries ou repetições",
+      description: issues.length > 1 ? `${first.message} E mais ${issues.length - 1} exercício(s).` : first.message,
+      variant: "destructive",
+    });
+    focusSaveIssue(first);
+    return true;
+  };
+
   const saveAllDraft = async () => {
     const isCurrent = captureSaveScope();
     if (isTemplate) { await saveTemplate(); return; }
@@ -1159,6 +1189,7 @@ export default function WorkoutBuilder() {
       toast({ title: "Preencha o título de todos os treinos", variant: "destructive" });
       return;
     }
+    if (blockMissingSetsOrReps()) return;
     setSaving(true);
     setValidationResult(null);
     setSaveIssues([]);
@@ -2026,8 +2057,8 @@ export default function WorkoutBuilder() {
                                       <Input
                                         value={ex.sets}
                                         onChange={(e) => updateExercise(wIdx, exIdx, "sets", e.target.value)}
-                                        className="bg-secondary border-border h-8 text-sm"
-                                        placeholder="3"
+                                        aria-invalid={!isFilledSets(ex.sets)}
+                                        className={cn("bg-secondary border-border h-8 text-sm", !isFilledSets(ex.sets) && "border-destructive")}
                                         disabled={saving}
                                       />
                                     </div>
@@ -2036,8 +2067,8 @@ export default function WorkoutBuilder() {
                                       <Input
                                         value={ex.reps}
                                         onChange={(e) => updateExercise(wIdx, exIdx, "reps", e.target.value)}
-                                        className="bg-secondary border-border h-8 text-sm"
-                                        placeholder="12"
+                                        aria-invalid={!isFilledReps(ex.reps)}
+                                        className={cn("bg-secondary border-border h-8 text-sm", !isFilledReps(ex.reps) && "border-destructive")}
                                         disabled={saving}
                                       />
                                     </div>
@@ -2064,7 +2095,7 @@ export default function WorkoutBuilder() {
                                     </div>
                                   </div>
                                   <SetTypesEditor
-                                    sets={Number.parseInt(ex.sets, 10) || 3}
+                                    sets={Number.parseInt(ex.sets, 10) || 0}
                                     currentTypes={ex.set_types}
                                     disabled={saving}
                                     label="Tipos de Série"
@@ -2099,11 +2130,11 @@ export default function WorkoutBuilder() {
                                     >
                                       <div className="space-y-1">
                                         <Label className="text-[11px] text-muted-foreground">Séries</Label>
-                                        <Input type="number" min={1} value={block.sets} onChange={(event) => updateBlock("sets", event.target.value)} className="h-8 bg-background" disabled={saving} />
+                                        <Input type="number" min={1} value={block.sets > 0 ? block.sets : ""} onChange={(event) => updateBlock("sets", event.target.value)} aria-invalid={!(block.sets > 0)} className={cn("h-8 bg-background", !(block.sets > 0) && "border-destructive")} disabled={saving} />
                                       </div>
                                       <div className="space-y-1">
                                         <Label className="text-[11px] text-muted-foreground">Repetições</Label>
-                                        <Input value={block.reps} onChange={(event) => updateBlock("reps", event.target.value)} className="h-8 bg-background" disabled={saving} />
+                                        <Input value={block.reps} onChange={(event) => updateBlock("reps", event.target.value)} aria-invalid={!isFilledReps(block.reps)} className={cn("h-8 bg-background", !isFilledReps(block.reps) && "border-destructive")} disabled={saving} />
                                       </div>
                                       <div className="space-y-1">
                                         <Label className="text-[11px] text-muted-foreground">Descanso (s)</Label>
