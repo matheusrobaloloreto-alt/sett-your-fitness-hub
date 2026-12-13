@@ -88,6 +88,10 @@ export function studentsWithOverduePayments(payments: PaymentLike[], today: stri
   return overdue;
 }
 
+function contractExpired(s: StudentSignals) {
+  return typeof s.contractEndsInDays === "number" && s.contractEndsInDays < 0;
+}
+
 function renewalDays(s: StudentSignals) {
   return "contractEndsInDays" in s ? s.contractEndsInDays : s.cycleEndsInDays;
 }
@@ -102,6 +106,8 @@ export function deriveStudentStatus(s: StudentSignals, policy: RiskPolicy = DEFA
 
   if (!s.hasAnamnesis) return "anamnese_pendente";
   if (!s.hasAssessment) return "avaliacao_pendente";
+  // Contrato vencido: o próximo passo é renovar, não prescrever sem contrato vigente.
+  if (contractExpired(s)) return "renovacao";
   if (!s.hasActiveWorkout) return "aguardando_prescricao";
 
   // Já ativo — checa sinais de risco / renovação.
@@ -123,9 +129,9 @@ export function riskReasons(s: StudentSignals, policy: RiskPolicy = DEFAULT_COMP
   if (typeof s.daysSinceLastTraining === "number" && s.daysSinceLastTraining >= policy.risk_no_workout_days)
     reasons.push(`Sem treinar há ${s.daysSinceLastTraining} dias`);
   if (typeof s.contractEndsInDays === "number" && s.contractEndsInDays <= policy.renewal_notice_days)
-    reasons.push(s.contractEndsInDays < 0 ? "Contrato vencido" : s.contractEndsInDays === 0 ? "Contrato vence hoje" : `Contrato vence em ${s.contractEndsInDays} dias`);
+    reasons.push(s.contractEndsInDays < 0 ? `Contrato vencido há ${-s.contractEndsInDays} ${s.contractEndsInDays === -1 ? "dia" : "dias"}` : s.contractEndsInDays === 0 ? "Contrato vence hoje" : `Contrato vence em ${s.contractEndsInDays} dias`);
   if (typeof s.cycleEndsInDays === "number" && s.cycleEndsInDays <= policy.renewal_notice_days)
     reasons.push(s.cycleEndsInDays <= 0 ? "Ciclo vencido" : `Ciclo vence em ${s.cycleEndsInDays} dias`);
-  if (!s.hasActiveWorkout) reasons.push("Sem treino ativo");
+  if (!s.hasActiveWorkout && !contractExpired(s)) reasons.push("Sem treino ativo");
   return reasons;
 }

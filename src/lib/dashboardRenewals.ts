@@ -3,6 +3,7 @@ import type { NavigateFunction } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { resolveVerifiedWhatsAppRecipient } from "../../supabase/functions/_shared/whatsappIdentity";
 import type { CompanyDashboardSnapshot, DashboardRenewalRow } from "./companyDashboardSnapshot";
+import { compareIds, renewalTimestamp } from "./enrollmentOrder";
 import { readPages } from "./pagedRead";
 import { createPlansLink, draftCompanyEventSequence, isRenewalOverdue, openStudentChat, renewalMessage } from "./studentChat";
 import { OPEN_ENROLLMENT_STATUSES } from "./studentRoster";
@@ -11,21 +12,6 @@ import { sameRenewalRecipient } from "./whatsappChatRequest";
 // "attention" (the default) = already overdue + due within the company's notice
 // window, regardless of calendar month, so nobody late hides behind a month filter.
 export type RenewalPeriod = "attention" | "currentMonth" | "previousMonth" | "all";
-
-// Postgres JSON timestamps carry up to six decimal places. Parse the zone and
-// whole second separately so Date never truncates the fractional tie-break.
-function renewalTimestamp(value: unknown): bigint | null {
-  if (typeof value !== "string") return null;
-  const match = /^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}(?::?\d{2})?)$/.exec(value);
-  if (!match) return null;
-  const second = parseISO(match[1] + match[3]).getTime();
-  return Number.isFinite(second) ? BigInt(second) * 1000n + BigInt((match[2] ?? "").padEnd(6, "0")) : null;
-}
-
-function compareIds(left: string, right: string) {
-  // UUIDs emitted by Postgres are lowercase. Code unit order matches byte order.
-  return left < right ? -1 : left > right ? 1 : 0;
-}
 
 function isRenewalRow(value: unknown): value is DashboardRenewalRow {
   if (!value || typeof value !== "object") return false;

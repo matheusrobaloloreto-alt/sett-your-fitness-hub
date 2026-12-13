@@ -83,7 +83,16 @@ describe("renovação = fim do contrato, não do ciclo", () => {
     expect(deriveStudentStatus({ ...base, contractEndsInDays: -3 })).toBe("renovacao");
     expect(riskReasons({ ...base, contractEndsInDays: 5 })).toContain("Contrato vence em 5 dias");
     expect(riskReasons({ ...base, contractEndsInDays: 0 })).toContain("Contrato vence hoje");
-    expect(riskReasons({ ...base, contractEndsInDays: -2 })).toContain("Contrato vencido");
+    expect(riskReasons({ ...base, contractEndsInDays: -2 })).toContain("Contrato vencido há 2 dias");
+  });
+
+  it("contrato vencido sem treino ativo é renovação, não prescrição pendente", () => {
+    const expired = { ...base, hasActiveWorkout: false, contractEndsInDays: -243 };
+    expect(deriveStudentStatus(expired)).toBe("renovacao");
+    expect(riskReasons(expired)).toEqual(["Contrato vencido há 243 dias"]);
+    expect(riskReasons({ ...base, contractEndsInDays: -1 })).toContain("Contrato vencido há 1 dia");
+    expect(deriveStudentStatus({ ...base, hasActiveWorkout: false, contractEndsInDays: 0 })).toBe("aguardando_prescricao");
+    expect(deriveStudentStatus({ ...base, hasActiveWorkout: false, contractEndsInDays: null })).toBe("aguardando_prescricao");
   });
 
   it("sem contrato informado mantém o comportamento antigo pelo ciclo", () => {

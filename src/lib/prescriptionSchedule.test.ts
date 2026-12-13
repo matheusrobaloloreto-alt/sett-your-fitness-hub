@@ -548,3 +548,27 @@ it('selects a current commercial enrollment even while its training start is del
  const delayed = { id: 'delayed', status: 'active', start_date: '2026-01-01', end_date: '2026-12-31', training_start_date: '2026-03-01' };
  expect(selectPrescriptionEnrollment([delayed], { today: '2026-02-01' })?.id).toBe('delayed');
 });
+
+describe("selectExpiredEnrollment", () => {
+  const expired = (id: string, created_at: string, over = {}) => ({ id, status: "awaiting_renewal", start_date: "2026-01-01", end_date: "2026-06-01", created_at, ...over });
+  const pick = async (rows: ReturnType<typeof expired>[]) => {
+    const { selectExpiredEnrollment } = await import("./prescriptionSchedule");
+    return selectExpiredEnrollment(rows, "2026-12-13")?.id ?? null;
+  };
+
+  it("usa a ordem do checkout: status, created_at com microssegundos e maior id", async () => {
+    const same = "2026-01-01T10:00:00.5+00:00";
+    expect(await pick([expired("a", same), expired("b", same)])).toBe("b");
+    expect(await pick([expired("b", same), expired("a", same)])).toBe("b");
+    expect(await pick([expired("b", "2026-01-01T10:00:00+00:00"), expired("a", "2026-01-01T10:00:00.000001+00:00")])).toBe("a");
+    expect(await pick([expired("b", "2026-02-01T10:00:00+00:00"), expired("a", same, { status: "awaiting_training" })])).toBe("a");
+  });
+
+  it("não escolhe nada quando há contrato vigente, futuro ou sem fim definido", async () => {
+    const old = expired("old", "2026-01-01T10:00:00+00:00");
+    for (const end_date of ["2026-12-13", "2027-03-01", null]) {
+      expect(await pick([old, expired("next", "2026-12-01T10:00:00+00:00", { status: "active", end_date })])).toBeNull();
+    }
+    expect(await pick([expired("done", "2026-01-01T10:00:00+00:00", { status: "completed" })])).toBeNull();
+  });
+});

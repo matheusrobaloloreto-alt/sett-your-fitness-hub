@@ -1,3 +1,4 @@
+import { compareIds, renewalTimestamp } from './enrollmentOrder';
 import { coversScheduleDay, cycleMatchesContext, enrollmentTerm, hasCurrentDigitalPrescription, hasPrescriptionHistory, isSupersededCycle, scheduleDay, type ScheduleContext } from './prescriptionCoverage';
 
 export { isSupersededCycle };
@@ -430,6 +431,26 @@ export function selectPrescriptionEnrollment<T extends PrescriptionEnrollment>(
       if (statusDifference !== 0) return statusDifference;
       return String(b.created_at || "").localeCompare(String(a.created_at || ""));
     })[0] ?? null;
+}
+
+function compareTimestamps(left: unknown, right: unknown) {
+  const a = renewalTimestamp(left) ?? -1n;
+  const b = renewalTimestamp(right) ?? -1n;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Matrícula a renovar quando todo contrato aberto do aluno já terminou. Devolve null se
+ * houver contrato aberto sem fim definido, vigente ou futuro (já renovado). Com mais de um
+ * vencido, usa a ordem do checkout (status, created_at desc, id desc), que recusa o link de
+ * qualquer outra matrícula.
+ */
+export function selectExpiredEnrollment<T extends PrescriptionEnrollment>(enrollments: T[], today: string): T | null {
+  const priority = ["active", "awaiting_training", "awaiting_renewal"];
+  const open = enrollments.filter(enrollment => priority.includes(enrollment.status));
+  if (!open.length || open.some(enrollment => !enrollment.end_date || enrollment.end_date.slice(0, 10) >= today)) return null;
+  return [...open].sort((a, b) => priority.indexOf(a.status) - priority.indexOf(b.status)
+    || compareTimestamps(b.created_at, a.created_at) || compareIds(b.id, a.id))[0];
 }
 
 /**

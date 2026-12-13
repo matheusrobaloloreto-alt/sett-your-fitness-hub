@@ -1,4 +1,4 @@
-import { selectPrescriptionEnrollment, type PrescriptionScheduleCycle } from '@/lib/prescriptionSchedule';
+import { selectExpiredEnrollment, selectPrescriptionEnrollment, type PrescriptionScheduleCycle } from '@/lib/prescriptionSchedule';
 import { projectPrescriptionCoverage, scheduleDay } from '@/lib/prescriptionCoverage';
 // Central de Atenção ("semáforo BNITO"): unifica os sinais de atenção por aluno usando a máquina
 // de status única (studentStatus) + dor relatada na anamnese, com PRÓXIMA MELHOR AÇÃO:
@@ -36,10 +36,13 @@ interface RiskRow {
 }
 
 // Mensagem pronta por situação (tom humano, aberta como rascunho no chat interno).
-function buildMessage(name: string, status: StudentStatus, reasons: string[], pain?: string | null): string {
+function buildMessage(name: string, status: StudentStatus, reasons: string[], pain?: string | null, contractEndsInDays?: number | null): string {
   const first = (name || "").split(" ")[0] || "tudo bem";
   if (pain) {
     return `Oi ${first}! Vi que você relatou dor (${pain}). Como está se sentindo hoje? Quero ajustar seu treino pra treinar sem dor — me conta como foi essa semana. 💪`;
+  }
+  if (status === "renovacao" && typeof contractEndsInDays === "number" && contractEndsInDays < 0) {
+    return `Oi ${first}! Seu plano venceu e quero muito continuar acompanhando sua evolução. Bora renovar e planejar os próximos treinos? Me chama aqui! 🚀`;
   }
   if (status === "renovacao") {
     return `Oi ${first}! Seu ciclo de treino está chegando ao fim — bora planejar o próximo? Já tenho ideias pra sua evolução. Me chama aqui! 🚀`;
@@ -120,18 +123,22 @@ export function AtRiskStudents({ readOnly = false, routePrefix = "admin" }: { re
       (assessments ?? []).forEach((a: any) => { if (!lastAssessment[a.student_id]) lastAssessment[a.student_id] = a.created_at; });
 
       const now = Date.now();
+      const today = businessDateYmd();
       const out: RiskRow[] = [];
       for (const s of students as any[]) {
         const last = lastSession[s.id];
         const daysSince = last ? Math.floor((now - new Date(last).getTime()) / 86400000) : null;
-        const enrollment = selectPrescriptionEnrollment((enrollments ?? []).filter(enrollment => enrollment.student_id === s.id), { expectedStudentId: s.id, expectedCompanyId: effectiveCompanyId });
+        const studentEnrollments = (enrollments ?? []).filter(enrollment => enrollment.student_id === s.id);
+        const enrollment = selectPrescriptionEnrollment(studentEnrollments, { expectedStudentId: s.id, expectedCompanyId: effectiveCompanyId });
         const plan = enrollment?.plans;
         const coverage = enrollment ? projectPrescriptionCoverage({ enrollment, cycles: scheduleCycles, expectedStudentId: s.id, expectedCompanyId: effectiveCompanyId,
           planDurationDays: plan?.duration_days ?? (plan?.duration_weeks ? plan.duration_weeks * 7 : undefined), cycleDurationDays: plan?.cycle_duration_days ?? 42 }) : null;
         const currentWorkoutCycles = coverage?.cycles.filter(cycle => coverage.currentWorkoutCycleIds.includes(cycle.id)) ?? [];
         const endDay = currentWorkoutCycles.length ? Math.min(...currentWorkoutCycles.map(cycle => scheduleDay(cycle.end_date)), coverage?.term?.end ?? Infinity) : NaN;
         const cycleEndsInDays = Number.isFinite(endDay) ? Math.round((endDay - scheduleDay(new Date())) / 86400000) : null;
-        const contractEndDay = enrollment?.end_date ? scheduleDay(enrollment.end_date) : NaN;
+        // Sem matrícula vigente, o contrato vencido é o que precisa de renovação.
+        const contract = enrollment ?? selectExpiredEnrollment(studentEnrollments, today);
+        const contractEndDay = contract?.end_date ? scheduleDay(contract.end_date) : NaN;
         const contractEndsInDays = Number.isFinite(contractEndDay) ? Math.round((contractEndDay - scheduleDay(new Date())) / 86400000) : null;
         const signals = {
           baseStatus: s.status, hasAnamnesis: true, hasAssessment: true, hasActiveWorkout: coverage?.hasCurrentWorkout ?? false,
@@ -146,15 +153,16 @@ export function AtRiskStudents({ readOnly = false, routePrefix = "admin" }: { re
         // Entra no painel: risco/renovação (como antes) OU dor relatada OU reavaliação devida (mesmo "ativo").
         if (status === "aguardando_prescricao" || status === "risco" || status === "renovacao" || ((pain || reassessDue) && status === "ativo")) {
           const reasons = coverage?.notStarted ? [] : riskReasons(signals, policy);
-          if (!coverage?.hasCurrentWorkout && !coverage?.notStarted) reasons.unshift(coverage?.hasCurrentOfflinePrescription ? 'Prescrição registrada fora do app; sem treino digital vigente' : enrollment ? 'Plano vigente sem treino publicado' : 'Sem matrícula vigente por datas');
+          const expired = typeof contractEndsInDays === "number" && contractEndsInDays < 0;
+          if (!expired && !coverage?.hasCurrentWorkout && !coverage?.notStarted) reasons.unshift(coverage?.hasCurrentOfflinePrescription ? 'Prescrição registrada fora do app; sem treino digital vigente' : enrollment ? 'Plano vigente sem treino publicado' : 'Sem matrícula vigente por datas');
           if (coverage?.warnings.includes('schedule_gap')) reasons.push('Lacuna na agenda contratada');
           if (coverage?.warnings.includes('schedule_overlap_or_review')) reasons.push('Agenda pendente de revisão: sobreposição');
           if (coverage?.warnings.includes('history_outside_current_contract')) reasons.push('Histórico anterior no contrato atual');
           if (reassessDue) reasons.unshift(`Reavaliação devida (última há ${Math.floor((now - new Date(la).getTime()) / 86400000)}d)`);
           if (pain) reasons.unshift(`Dor: ${pain}`);
           out.push({
-            id: s.id, name: s.full_name, status, reasons, scheduledStart: coverage?.notStarted, chatId: chatByStudent[s.id], pain, cycleEndsInDays, contractEndsInDays, enrollmentId: enrollment?.id,
-            message: buildMessage(s.full_name, status, reasons, pain),
+            id: s.id, name: s.full_name, status, reasons, scheduledStart: coverage?.notStarted, chatId: chatByStudent[s.id], pain, cycleEndsInDays, contractEndsInDays, enrollmentId: contract?.id,
+            message: buildMessage(s.full_name, status, reasons, pain, contractEndsInDays),
             tone: pain || status === "risco" ? "red" : "amber",
           });
         }
