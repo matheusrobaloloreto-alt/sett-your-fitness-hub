@@ -236,7 +236,7 @@ async function requireStaff(req: Request, studentId: unknown) {
   if (userError || !userData?.user?.id) throw new HttpError(401, "Unauthorized");
   const tenant = await assertTenantAccess(supabase, { sub: userData.user.id }, { studentId });
   const roles = await Promise.all(
-    ["master", "admin", "coordinator", "trainer"].map((role) =>
+    ["master", "admin", "coordinator", "trainer", "secretary"].map((role) =>
       supabase.rpc("has_role", { _user_id: tenant.userId, _role: role })
     ),
   );
@@ -265,7 +265,7 @@ async function requireCompanyStaff(req: Request, companyId: unknown) {
     { companyId, requireStaff: true },
   );
   const roleResults = await Promise.all(
-    ["master", "admin", "coordinator", "trainer"].map((role) =>
+    ["master", "admin", "coordinator", "trainer", "secretary"].map((role) =>
       supabase.rpc("has_role", { _user_id: userId, _role: role })
     ),
   );

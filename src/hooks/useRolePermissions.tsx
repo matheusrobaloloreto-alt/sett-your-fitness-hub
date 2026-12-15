@@ -20,6 +20,8 @@ export type PermissionModule =
 const DEFAULT_PERMISSIONS: Record<string, PermissionModule[]> = {
   coordinator: ["dashboard", "registration", "anamnesis", "students", "exercises", "agenda"],
   trainer: ["dashboard", "registration", "anamnesis", "students", "exercises", "agenda"],
+  // Secretária começa igual ao treinador; o admin ajusta na tela de Equipe.
+  secretary: ["dashboard", "registration", "anamnesis", "students", "exercises", "agenda"],
 };
 
 interface RolePermission {

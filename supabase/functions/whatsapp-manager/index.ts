@@ -321,9 +321,14 @@ Deno.serve(async (req) => {
       _user_id: userId,
       _role: "trainer",
     });
+    // Secretária: mesmas permissões do treinador por enquanto.
+    const { data: hasSecretary } = await adminClient.rpc("has_role", {
+      _user_id: userId,
+      _role: "secretary",
+    });
 
     const isPrivileged = !!(hasAdmin || hasMaster);
-    const canChat = isPrivileged || !!hasCoord || !!hasTrainer;
+    const canChat = isPrivileged || !!hasCoord || !!hasTrainer || !!hasSecretary;
     if (!canChat) return json({ error: "Forbidden" }, 403);
 
     const body = await req.json();
@@ -390,7 +395,7 @@ Deno.serve(async (req) => {
     const usesDashboardFeedback = action === "workout-feedback-origin" || action === "acknowledge-workout-feedback"
       || (action === "send-message" && body.dashboardFeedbackId != null);
     if (usesDashboardFeedback && !isPrivileged) {
-      const permittedRoles = [hasCoord && "coordinator", hasTrainer && "trainer"].filter(Boolean);
+      const permittedRoles = [hasCoord && "coordinator", hasTrainer && "trainer", hasSecretary && "secretary"].filter(Boolean);
       const { data: permission, error } = await adminClient.from("role_permissions").select("role")
         .eq("company_id", resolvedCompanyId).eq("module", "whatsapp").eq("enabled", true)
         .in("role", permittedRoles).limit(1).maybeSingle();

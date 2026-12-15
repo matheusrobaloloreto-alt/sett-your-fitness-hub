@@ -55,7 +55,7 @@ export async function handleActivateStudentAccess(req: Request) {
     }
 
     const roles = callerRoles?.map((r: any) => r.role) || [];
-    if (!roles.some((r: string) => ["admin", "master", "coordinator", "trainer"].includes(r))) {
+    if (!roles.some((r: string) => ["admin", "master", "coordinator", "trainer", "secretary"].includes(r))) {
       return new Response(JSON.stringify({ error: "Forbidden" }), {
         status: 403,
         headers: { ...corsHeaders, "Content-Type": "application/json" },

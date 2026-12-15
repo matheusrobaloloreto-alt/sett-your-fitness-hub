@@ -154,7 +154,7 @@ const trainerAlwaysAvailableModules = new Set<PermissionModule>([
 ]);
 
 export function AppSidebar({ linen = false }: { linen?: boolean }) {
-  const { role, signOut, user, companyId } = useAuth();
+  const { role, actualRole, signOut, user, companyId } = useAuth();
   const features = useCompanyFeatures();
   const { canAccess } = useRolePermissions();
   const { settings } = useTheme();
@@ -252,7 +252,7 @@ export function AppSidebar({ linen = false }: { linen?: boolean }) {
     ? `Visualizando: ${viewingCompany?.name}` 
     : isMaster 
       ? "Master" 
-      : role || "...";
+      : actualRole === "secretary" ? "secretária" : role || "...";
 
   return (
     <>
