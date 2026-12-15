@@ -22,7 +22,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Plus, Trash2, FileText, Pencil, Paperclip, Loader2, Image, Film, Music, X } from "lucide-react";
+import { Plus, Trash2, FileText, Pencil, Paperclip, Loader2, Image, Film, Music, X, Send } from "lucide-react";
 import { toast } from "sonner";
 import { useAuth } from "@/hooks/useAuth";
 import { useMaster } from "@/contexts/MasterContext";
@@ -71,7 +71,18 @@ function AttachmentPreview({ attachment }: { attachment: MessageTemplateAttachme
   return <audio src={url} controls preload="metadata" className="w-full min-w-0" onError={() => setFailed(true)} />;
 }
 
-export default function WhatsAppTemplates() {
+type WhatsAppTemplatesProps = {
+  /** Dentro da conversa (painel lateral) em vez da página própria. */
+  embedded?: boolean;
+  /** Texto digitado na conversa: vira o conteúdo inicial de uma nova mensagem rápida. */
+  draftContent?: string;
+  /** Usar a mensagem na conversa aberta. */
+  onUse?: (template: MediaMessageTemplate) => void;
+  /** Avisado depois de criar, editar ou excluir. */
+  onChanged?: () => void;
+};
+
+export default function WhatsAppTemplates({ embedded = false, draftContent = "", onUse, onChanged }: WhatsAppTemplatesProps = {}) {
   const { role, companyId } = useAuth();
   const { viewingCompany, isViewingCompany } = useMaster();
 
@@ -170,7 +181,7 @@ export default function WhatsAppTemplates() {
     setEditorCompanyId(effectiveCompanyId);
     setAttachments([]);
     setTplTitle("");
-    setTplContent("");
+    setTplContent(draftContent.trim());
     setTplShortcut("");
     setDialogOpen(true);
   };
@@ -291,8 +302,9 @@ export default function WhatsAppTemplates() {
       uncertainSave.current = null;
       draftUploads.current = [];
       setDialogOpen(false);
-      toast.success(editingTemplate ? "Template atualizado" : "Template criado");
+      toast.success(editingTemplate ? "Mensagem rápida atualizada" : "Mensagem rápida salva");
       void loadTemplates();
+      onChanged?.();
     };
     const reconcile = async () => {
       const { data, error } = await supabase.from("message_templates").select("*")
@@ -355,8 +367,9 @@ export default function WhatsAppTemplates() {
       if (!data) throw new Error("O template não foi removido");
       if (version === editorVersion.current) {
         setDeleteTarget(null);
-        toast.success("Template removido");
+        toast.success("Mensagem rápida removida");
         void loadTemplates();
+        onChanged?.();
       }
     } catch (error) {
       if (version === editorVersion.current) toast.error(errorMessage(error, "Não foi possível remover o template"));
@@ -367,13 +380,15 @@ export default function WhatsAppTemplates() {
 
   return (
     <>
-      <div className="flex flex-col h-[calc(100vh-4rem)]">
-        <div className="mb-3 flex items-center justify-between">
-          <div>
-            <h1 className="text-xl sm:text-2xl font-bold text-primary">Templates de Mensagem</h1>
+      <div className={embedded ? "flex h-full min-h-0 flex-col" : "flex flex-col h-[calc(100vh-4rem)]"}>
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            {embedded
+              ? <p className="text-xs text-muted-foreground">Sem limite de quantidade. Cada uma pode ter texto, imagens, vídeos, áudios e arquivos.</p>
+              : <h1 className="text-xl sm:text-2xl font-bold text-primary">Mensagens rápidas</h1>}
           </div>
           <Button size="sm" className="gap-1 shrink-0" onClick={openNew} disabled={!effectiveCompanyId || deleting}>
-            <Plus className="h-4 w-4" /><span className="hidden sm:inline">Novo Template</span><span className="sm:hidden">Novo</span>
+            <Plus className="h-4 w-4" /><span className="hidden sm:inline">Nova mensagem</span><span className="sm:hidden">Nova</span>
           </Button>
         </div>
 
@@ -392,7 +407,7 @@ export default function WhatsAppTemplates() {
               ) : templates.length === 0 ? (
                 <div className="p-6 text-center text-muted-foreground text-sm">
                   <FileText className="h-10 w-10 mx-auto mb-2 opacity-30" />
-                  <p>Nenhum template criado.</p>
+                  <p>Nenhuma mensagem rápida salva.</p>
                 </div>
               ) : (
                 templates.map(tpl => (
@@ -404,6 +419,11 @@ export default function WhatsAppTemplates() {
                         {tpl.shortcut && <Badge variant="secondary" className="text-[10px] max-w-full break-all">/{tpl.shortcut}</Badge>}
                       </div>
                       <div className="flex gap-1 shrink-0">
+                        {onUse && (
+                          <Button variant="outline" size="sm" className="h-7 gap-1 px-2 text-xs" onClick={() => onUse(tpl)} disabled={deleting} title="Colocar na conversa" aria-label={`Usar ${tpl.title}`}>
+                            <Send className="h-3 w-3" />Usar
+                          </Button>
+                        )}
                         <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => openEdit(tpl)} disabled={deleting} title="Editar template" aria-label={`Editar ${tpl.title}`}>
                           <Pencil className="h-3.5 w-3.5" />
                         </Button>
@@ -429,7 +449,7 @@ export default function WhatsAppTemplates() {
         <Dialog open={dialogOpen} onOpenChange={closeEditor}>
           <DialogContent className="sm:max-w-lg max-h-[90dvh] overflow-y-auto" aria-describedby={undefined}>
             <DialogHeader>
-              <DialogTitle>{editingTemplate ? "Editar Template" : "Novo Template"}</DialogTitle>
+              <DialogTitle>{editingTemplate ? "Editar mensagem rápida" : "Nova mensagem rápida"}</DialogTitle>
             </DialogHeader>
             <div className="space-y-4">
               <div className="space-y-2">
@@ -518,7 +538,7 @@ export default function WhatsAppTemplates() {
         <AlertDialog open={!!deleteTarget} onOpenChange={(open) => { if (!open && !deleting) setDeleteTarget(null); }}>
           <AlertDialogContent>
             <AlertDialogHeader>
-              <AlertDialogTitle>Excluir template?</AlertDialogTitle>
+              <AlertDialogTitle>Excluir mensagem rápida?</AlertDialogTitle>
               <AlertDialogDescription className="break-words">{deleteTarget?.title}</AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>

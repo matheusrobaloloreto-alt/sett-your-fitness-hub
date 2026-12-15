@@ -1,5 +1,5 @@
 import { useCompanyFeatures } from "@/hooks/useCompanyFeatures";
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -24,7 +24,7 @@ import {
   MessageCircle, ChevronDown, Tag, Trash2, Reply, Activity,
   ArrowLeft, Loader2, Maximize2, Minimize2,
   PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, RefreshCw,
-  ClipboardList, Smile, Sticker, FileDown, Inbox, AlarmClock,
+  ClipboardList, Smile, Sticker, FileDown, Inbox, AlarmClock, Pin, Zap,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { format, differenceInDays, isSameDay, isToday, isYesterday } from "date-fns";
@@ -34,6 +34,7 @@ import { WhatsAppMediaActions } from "@/components/WhatsAppMediaActions";
 import { AttendanceControls, ChatNotesButton, ChatReminderButton, ScheduleMessageButton, ScheduledMessagesStrip } from "@/components/WhatsAppAttendance";
 import { useWhatsAppReminders } from "@/hooks/useWhatsAppReminders";
 import { ATTENDANCE_STATUS, attendanceStatusOf, matchesAttendanceFilter, type AttendanceFilter } from "@/lib/whatsappAttendance";
+import { mergeRealtimeChat, withPinnedFirst } from "@/lib/whatsappChatList";
 import { buildConversationText, conversationFileName, mediaFileName, saveBlob, type ExportableMessage } from "@/lib/whatsappExport";
 import { useAuth } from "@/hooks/useAuth";
 import { useMaster } from "@/contexts/MasterContext";
@@ -152,7 +153,7 @@ type StudentContext = {
   enrollmentEndDate?: string | null;
 };
 
-type ChatScopeFilter = "all" | "unread" | "groups";
+type ChatScopeFilter = "all" | "unread" | "mine" | "pinned" | "groups";
 type ChatStatusFilter = WhatsAppStatusFilter;
 
 type BulkFilters = {
@@ -199,6 +200,17 @@ const DEFAULT_CATEGORY: CategoryItem = {
   color: "#64748b",
 };
 const ALL_VALUE = "__all__";
+// Gerenciador de mensagens rápidas (mesma tela de /whatsapp-templates), aberto num painel da conversa.
+const QuickMessagesManager = lazy(() => import("./WhatsAppTemplates"));
+
+const SCOPE_FILTER_LABELS: Record<ChatScopeFilter, string> = {
+  all: "Todas",
+  unread: "Não lidas",
+  mine: "Meus alunos",
+  pinned: "Fixadas",
+  groups: "Grupos",
+};
+
 const STATUS_FILTER_LABELS: Partial<Record<ChatStatusFilter, string>> = {
   active: "Ativos",
   leads: "Leads",
@@ -568,10 +580,10 @@ export default function WhatsAppChat({
   const [chatLabels, setChatLabels] = useState<Record<string, string[]>>({});
   const [scopeFilter, setScopeFilter] = useState<ChatScopeFilter>("all");
   const [statusFilter, setStatusFilter] = useState<ChatStatusFilter>("all");
-  const [mineOnly, setMineOnly] = useState(false);
+  // Conversas fixadas por mim (chat_id -> quando fixei).
+  const [pinnedAt, setPinnedAt] = useState<Record<string, string>>({});
   const [attendanceFilter, setAttendanceFilter] = useState<AttendanceFilter>("all");
   const [scheduledRefreshKey, setScheduledRefreshKey] = useState(0);
-  const [noWorkoutOnly, setNoWorkoutOnly] = useState(false);
   const [sendingAttachment, setSendingAttachment] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [recipientReviewChatId, setRecipientReviewChatId] = useState<string | null>(null);
@@ -635,6 +647,7 @@ export default function WhatsAppChat({
     }
   }, [effectiveCompanyId, selectedChatId, sending, editingMessage, newMessage, templateAttachments, replyingTo]);
   const [showTemplates, setShowTemplates] = useState(false);
+  const [quickMessagesOpen, setQuickMessagesOpen] = useState(false);
   const [templateFilter, setTemplateFilter] = useState("");
   const templatePopoverRef = useRef<HTMLDivElement>(null);
 
@@ -1024,27 +1037,17 @@ export default function WhatsAppChat({
       const nameMap: Record<string, string> = {};
       const photoMap: Record<string, string> = {};
 
+      // Fotos ficam só na tela, para quem ainda não tem: o servidor guarda a cópia permanente
+      // (fetch-profile-picture). Gravar o link temporário do WhatsApp aqui sobrescrevia essa
+      // cópia, o link expirava e cada gravação recarregava a lista em todas as telas abertas.
       if (contactsRes.ok) {
         const data = await contactsRes.json();
-        const updates: PromiseLike<unknown>[] = [];
         for (const contact of data.contacts || []) {
           const jid = contact.id || contact.remoteJid || contact.jid || "";
           const name = contact.pushName || contact.name || contact.notify || "";
           const photo = contact.profilePicUrl || contact.profilePictureUrl || contact.imgUrl || contact.picture || contact.profilePic || "";
           if (jid && name) nameMap[jid] = name;
-          if (jid && photo) {
-            photoMap[jid] = photo;
-            updates.push(
-              supabase
-                .from("whatsapp_chats")
-                .update({ contact_photo: photo })
-                .eq("remote_jid", jid)
-                .then(() => null)
-            );
-          }
-        }
-        if (updates.length > 0) {
-          await Promise.all(updates);
+          if (jid && photo) photoMap[jid] = photo;
         }
       }
 
@@ -1052,9 +1055,12 @@ export default function WhatsAppChat({
         const data = await groupsRes.json();
         const updates: PromiseLike<unknown>[] = [];
 
+        const knownNames = new Map(chatsRef.current.map((chat) => [chat.remote_jid, chat.contact_name]));
         for (const group of data.groups || []) {
           if (group.jid && group.subject) {
             nameMap[group.jid] = group.subject;
+            // Só grava quando o grupo já é uma conversa e o nome mudou de verdade.
+            if (!knownNames.has(group.jid) || knownNames.get(group.jid) === group.subject) continue;
             updates.push(
               supabase
                 .from("whatsapp_chats")
@@ -1073,7 +1079,7 @@ export default function WhatsAppChat({
       setContactNames(nameMap);
       if (Object.keys(photoMap).length > 0) {
         setChats((prev) => prev.map((chat) => (
-          photoMap[chat.remote_jid] ? { ...chat, contact_photo: photoMap[chat.remote_jid] } : chat
+          !chat.contact_photo && photoMap[chat.remote_jid] ? { ...chat, contact_photo: photoMap[chat.remote_jid] } : chat
         )));
       }
     } catch (err) {
@@ -1244,6 +1250,43 @@ export default function WhatsAppChat({
     dueCount: dueReminderCount,
     reload: reloadReminders,
   } = useWhatsAppReminders(effectiveCompanyId, user?.id, openChatFromReminder);
+
+  // Conversas fixadas: cada pessoa da equipe tem as suas (tabela whatsapp_chat_pins).
+  useEffect(() => {
+    let active = true;
+    setPinnedAt({});
+    if (!effectiveCompanyId || !user?.id) return () => { active = false; };
+    void supabase
+      .from("whatsapp_chat_pins")
+      .select("chat_id, pinned_at")
+      .eq("company_id", effectiveCompanyId)
+      .eq("user_id", user.id)
+      .then(({ data, error }) => {
+        if (!active) return;
+        if (error) { console.error("Falha ao carregar conversas fixadas:", error); return; }
+        setPinnedAt(Object.fromEntries((data || []).map((row) => [row.chat_id, row.pinned_at])));
+      });
+    return () => { active = false; };
+  }, [effectiveCompanyId, user?.id]);
+
+  const togglePinnedChat = useCallback(async (chatId: string) => {
+    if (!user?.id) return;
+    const wasPinned = Boolean(pinnedAt[chatId]);
+    const previous = pinnedAt;
+    setPinnedAt((current) => {
+      const next = { ...current };
+      if (wasPinned) delete next[chatId];
+      else next[chatId] = new Date().toISOString();
+      return next;
+    });
+    const { error } = wasPinned
+      ? await supabase.from("whatsapp_chat_pins").delete().eq("chat_id", chatId).eq("user_id", user.id)
+      : await supabase.from("whatsapp_chat_pins").insert({ chat_id: chatId });
+    if (error) {
+      setPinnedAt(previous);
+      toast.error(wasPinned ? "Não foi possível desafixar a conversa." : "Não foi possível fixar a conversa.");
+    }
+  }, [pinnedAt, user?.id]);
   const patchChat = useCallback((chatId: string, patch: Partial<Chat>) => {
     setChats((prev) => prev.map((chat) => (chat.id === chatId ? { ...chat, ...patch } : chat)));
   }, []);
@@ -1549,7 +1592,8 @@ export default function WhatsAppChat({
         if (newMsg.chat_id === selectedChatIdRef.current) {
           setMessages((prev) => upsertWhatsAppMessage(prev, newMsg));
         }
-        scheduleChatsRefresh();
+        // Conversa já listada: a prévia e a ordem chegam pela linha de whatsapp_chats abaixo.
+        if (!chatsRef.current.some((chat) => chat.id === newMsg.chat_id)) scheduleChatsRefresh();
       })
       .on("postgres_changes", { event: "UPDATE", schema: "public", table: "whatsapp_messages", filter: `company_id=eq.${effectiveCompanyId}` }, (payload) => {
         const updatedMsg = payload.new as Message & { chat_id: string };
@@ -1559,7 +1603,17 @@ export default function WhatsAppChat({
         // Atualizações de status (enviada/entregue/lida) não mudam a lista de conversas;
         // mudanças reais da conversa chegam pelo canal de whatsapp_chats abaixo.
       })
-      .on("postgres_changes", { event: "*", schema: "public", table: "whatsapp_chats", filter: `company_id=eq.${effectiveCompanyId}` }, () => { scheduleChatsRefresh(); })
+      .on("postgres_changes", { event: "*", schema: "public", table: "whatsapp_chats", filter: `company_id=eq.${effectiveCompanyId}` }, (payload) => {
+        // Mudança numa conversa conhecida atualiza só aquela linha; recarregar a lista inteira
+        // (434 conversas + alunos) a cada mudança deixava a tela lenta para toda a equipe.
+        const next = payload.eventType === "UPDATE" ? payload.new as Partial<Chat> & { id: string } : null;
+        const current = next ? chatsRef.current.find((chat) => chat.id === next.id) : undefined;
+        if (!next || !current || (next.student_id ?? null) !== (current.student_id ?? null)) {
+          scheduleChatsRefresh();
+          return;
+        }
+        setChats((previous) => mergeRealtimeChat(previous, next));
+      })
       .subscribe();
     return () => { supabase.removeChannel(channel); };
   }, [effectiveCompanyId, scheduleChatsRefresh]);
@@ -2465,8 +2519,7 @@ export default function WhatsAppChat({
   const hasActiveChatFilters = (
     scopeFilter !== "all"
     || statusFilter !== "all"
-    || mineOnly
-    || noWorkoutOnly
+    || attendanceFilter !== "all"
     || (canFilterByTrainer && trainerFilterId !== ALL_VALUE)
   );
 
@@ -2483,12 +2536,9 @@ export default function WhatsAppChat({
     if (canFilterByTrainer && trainerFilterId !== ALL_VALUE && c.student?.assigned_trainer_id !== trainerFilterId) return false;
     if (scopeFilter === "unread" && (c.unread_count || 0) === 0) return false;
     if (scopeFilter === "groups" && !c.remote_jid.includes("@g.us")) return false;
-    if (mineOnly && c.student?.assigned_trainer_id !== user?.id) return false;
+    if (scopeFilter === "mine" && c.student?.assigned_trainer_id !== user?.id) return false;
+    if (scopeFilter === "pinned" && !pinnedAt[c.id]) return false;
     if (!matchesAttendanceFilter(c, attendanceFilter, { userId: user?.id, dueReminderChatIds })) return false;
-    if (noWorkoutOnly) {
-      const labels = chatLabels[c.id] || [];
-      if (!labels.includes("Aguardando Treino")) return false;
-    }
     if (statusFilter !== "all") {
       if (!matchesWhatsAppStatusFilter(c.student as FunnelStageStudent | null, statusFilter, {
         enrollmentEndDate: studentContexts[c.id]?.enrollmentEndDate,
@@ -2496,6 +2546,39 @@ export default function WhatsAppChat({
     }
     return true;
   });
+
+  // Coloca uma mensagem rápida no campo de texto (com os anexos dela) para revisar e enviar.
+  const applyTemplate = (t: TemplateItem) => {
+    const studentName = selectedChat?.student?.full_name || "";
+    if (loginDraftRef.current) { toast.error("Descarte o rascunho de acesso antes de usar templates."); return; }
+    let attachments: MessageTemplateAttachment[];
+    try { attachments = scopedMessageTemplateAttachments(t.attachments, effectiveCompanyId, t.id); }
+    catch (error) { toast.error(getErrorMessage(error, "Anexos inválidos")); return; }
+    const ctx = selectedChat ? studentContexts[selectedChat.id] : null;
+    const content = interpolateTemplate(t.content, {
+      nome: studentName,
+      primeiro_nome: studentName.split(" ")[0] || "",
+      plano: ctx?.planName || "",
+      vencimento: ctx?.dueDate ? format(new Date(ctx.dueDate), "dd/MM/yyyy") : "",
+      valor: ctx?.planValue != null ? ctx.planValue.toLocaleString("pt-BR", { style: "currency", currency: "BRL" }) : "",
+      dias_restantes: ctx?.daysRemaining ?? "",
+    });
+    setNewMessage(content);
+    const pending = attachments.map((attachment) => ({ ...attachment, templateId: t.id }));
+    setTemplateAttachments(pending);
+    templateDraftsRef.current.set(`${effectiveCompanyId}:${selectedChatId}`, { text: content, attachments: pending, reply: replyingTo });
+    setShowTemplates(false);
+    setQuickMessagesOpen(false);
+  };
+
+  const displayedChats = withPinnedFirst(filteredChats, pinnedAt);
+  const scopeCounts: Record<ChatScopeFilter, number> = {
+    all: chats.length,
+    unread: unreadCount,
+    mine: chats.filter((c) => user?.id && c.student?.assigned_trainer_id === user.id).length,
+    pinned: chats.filter((c) => pinnedAt[c.id]).length,
+    groups: chats.filter((c) => c.remote_jid.includes("@g.us")).length,
+  };
 
   const bulkRecipients = (bulkFilters.base === "current" ? filteredChats : chats)
     .filter((chat) => !isGroup(chat))
@@ -3014,7 +3097,7 @@ export default function WhatsAppChat({
                   <DropdownMenuTrigger asChild>
                     <Button variant={scopeFilter !== "all" ? "default" : "ghost"} size="sm" className="h-7 text-xs">
                       <Filter className="h-3 w-3 mr-1" />
-                      {scopeFilter === "unread" ? `Não lidas (${unreadCount})` : scopeFilter === "groups" ? "Grupos" : "Todas"}
+                      {SCOPE_FILTER_LABELS[scopeFilter]}{scopeFilter !== "all" ? ` (${scopeCounts[scopeFilter]})` : ""}
                       <ChevronDown className="h-3 w-3 ml-1" />
                     </Button>
                   </DropdownMenuTrigger>
@@ -3026,8 +3109,17 @@ export default function WhatsAppChat({
                       <MessageCircle className="h-3 w-3 mr-2" />Não lidas
                       {unreadCount > 0 && <Badge variant="destructive" className="ml-auto h-5 min-w-5 text-[10px] flex items-center justify-center">{unreadCount}</Badge>}
                     </DropdownMenuItem>
+                    <DropdownMenuItem onClick={() => setScopeFilter("mine")} className={cn(scopeFilter === "mine" && "bg-accent")} title="Conversas de alunos que têm você como treinador">
+                      <User className="h-3 w-3 mr-2" />Meus alunos
+                      <span className="ml-auto pl-3 text-[11px] text-muted-foreground">{scopeCounts.mine}</span>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onClick={() => setScopeFilter("pinned")} className={cn(scopeFilter === "pinned" && "bg-accent")}>
+                      <Pin className="h-3 w-3 mr-2" />Fixadas
+                      <span className="ml-auto pl-3 text-[11px] text-muted-foreground">{scopeCounts.pinned}</span>
+                    </DropdownMenuItem>
                     <DropdownMenuItem onClick={() => setScopeFilter("groups")} className={cn(scopeFilter === "groups" && "bg-accent")}>
                       <Users className="h-3 w-3 mr-2" />Grupos
+                      <span className="ml-auto pl-3 text-[11px] text-muted-foreground">{scopeCounts.groups}</span>
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -3085,23 +3177,6 @@ export default function WhatsAppChat({
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
-                <Button
-                  variant={mineOnly ? "default" : "ghost"}
-                  size="sm"
-                  className="h-7 text-xs"
-                  onClick={() => setMineOnly((value) => !value)}
-                  title="Alunos atribuídos a mim"
-                >
-                  Meus
-                </Button>
-                <Button
-                  variant={noWorkoutOnly ? "default" : "ghost"}
-                  size="sm"
-                  className="h-7 text-xs"
-                  onClick={() => setNoWorkoutOnly((value) => !value)}
-                >
-                  <AlertTriangle className="h-3 w-3 mr-1" />S/ Treino
-                </Button>
                 {hasActiveChatFilters && (
                   <Button
                     variant="ghost"
@@ -3110,8 +3185,7 @@ export default function WhatsAppChat({
                     onClick={() => {
                       setScopeFilter("all");
                       setStatusFilter("all");
-                      setMineOnly(false);
-                      setNoWorkoutOnly(false);
+                      setAttendanceFilter("all");
                       setTrainerFilterId(ALL_VALUE);
                     }}
                   >
@@ -3138,7 +3212,7 @@ export default function WhatsAppChat({
               ) : filteredChats.length === 0 ? (
                 <div className="p-6 text-center text-muted-foreground text-sm">Nenhuma conversa encontrada</div>
               ) : (
-                filteredChats.map((chat) => {
+                displayedChats.map((chat) => {
                   const labels = chatLabels[chat.id] || [];
                   const lastSenderName = chat.last_sender_id ? senderNames[chat.last_sender_id] : null;
                   const isUnread = Number(chat.unread_count || 0) > 0;
@@ -3180,8 +3254,21 @@ export default function WhatsAppChat({
                         }}
 	                        className={cn("relative flex min-h-[4.75rem] w-full min-w-0 items-start gap-3 border-b p-3 pr-14 text-left transition-colors md:min-h-0", whatsappDark.border, whatsappDark.hover, selectedChatId === chat.id && whatsappDark.activeRow)}
 	                      >
-	                        <div className="absolute right-3 top-3 z-10">
+	                        <div className="absolute right-3 top-3 z-10 flex flex-col items-center gap-1">
 	                          {readToggle}
+	                          <button
+	                            type="button"
+	                            onClick={(e) => { e.stopPropagation(); void togglePinnedChat(chat.id); }}
+	                            className={cn(
+	                              "flex h-7 w-7 items-center justify-center rounded-full transition-opacity hover:bg-muted focus-visible:opacity-100",
+	                              pinnedAt[chat.id] ? "text-primary" : "text-muted-foreground md:opacity-0 md:group-hover:opacity-100",
+	                            )}
+	                            title={pinnedAt[chat.id] ? "Desafixar conversa" : "Fixar conversa no topo"}
+	                            aria-label={pinnedAt[chat.id] ? "Desafixar conversa" : "Fixar conversa no topo"}
+	                            aria-pressed={Boolean(pinnedAt[chat.id])}
+	                          >
+	                            <Pin className={cn("h-3.5 w-3.5", pinnedAt[chat.id] && "fill-current")} />
+	                          </button>
 	                        </div>
 	                        {renderAvatar(chat)}
 	                        <div className="flex-1 min-w-0">
@@ -3909,6 +3996,25 @@ export default function WhatsAppChat({
 	                        onSelect={(emoji) => void handleQuickSticker(emoji)}
 	                        onUpload={() => stickerInputRef.current?.click()}
 	                      />
+	                      <Sheet open={quickMessagesOpen} onOpenChange={setQuickMessagesOpen}>
+	                        <SheetTrigger asChild>
+	                          <Button variant="ghost" size="icon" className="h-10 w-10 shrink-0 sm:h-9 sm:w-9" title="Mensagens rápidas" aria-label="Mensagens rápidas" disabled={sending || sendingAttachment || Boolean(editingMessage)}>
+	                            <Zap className="h-4 w-4" />
+	                          </Button>
+	                        </SheetTrigger>
+	                        <SheetContent side="right" className="flex h-dvh w-[min(100vw,30rem)] flex-col gap-3 p-4 sm:max-w-none" aria-describedby={undefined}>
+	                          <SheetHeader>
+	                            <SheetTitle className="flex items-center gap-2"><Zap className="h-4 w-4 text-primary" />Mensagens rápidas</SheetTitle>
+	                          </SheetHeader>
+	                          <div className="min-h-0 flex-1">
+	                            {quickMessagesOpen && (
+	                              <Suspense fallback={<div className="flex justify-center p-6"><Loader2 className="h-5 w-5 animate-spin" aria-label="Carregando mensagens rápidas" /></div>}>
+	                                <QuickMessagesManager embedded draftContent={newMessage} onUse={applyTemplate} onChanged={() => { void loadTemplates(); }} />
+	                              </Suspense>
+	                            )}
+	                          </div>
+	                        </SheetContent>
+	                      </Sheet>
 	                      {selectedChat.student_id && (
                         <Button variant="ghost" size="icon" className="hidden h-9 w-9 shrink-0 sm:inline-flex" title="Anexar último treino/avaliação" onClick={handleAttachLastEvaluation} disabled={sending || sendingAttachment || Boolean(editingMessage)}>
                           <Paperclip className="h-4 w-4" />
@@ -3922,7 +4028,7 @@ export default function WhatsAppChat({
                         </div>
 	                      <div className="relative min-w-0 flex-1">
                         <Textarea
-                          placeholder={editingMessage ? "Edite a mensagem..." : "Digite / para templates..."}
+                          placeholder={editingMessage ? "Edite a mensagem..." : "Mensagem (/ para mensagens rápidas)"}
                           value={newMessage}
                           onChange={(e) => {
                             const val = e.target.value;
@@ -3958,32 +4064,12 @@ export default function WhatsAppChat({
                             {templates
                               .filter(t => !templateFilter || t.title.toLowerCase().includes(templateFilter) || (t.shortcut && t.shortcut.toLowerCase().includes(templateFilter)))
                               .map(t => {
-                                const studentName = selectedChat?.student?.full_name || "";
                                 return (
                                   <button
                                     key={t.id}
                                     disabled={sending || sendingAttachment}
                                     className="w-full text-left px-3 py-2 hover:bg-muted/50 transition-colors border-b border-border last:border-b-0"
-                                    onClick={() => {
-                                      if (loginDraftRef.current) { toast.error("Descarte o rascunho de acesso antes de usar templates."); return; }
-                                      let attachments: MessageTemplateAttachment[];
-                                      try { attachments = scopedMessageTemplateAttachments(t.attachments, effectiveCompanyId, t.id); }
-                                      catch (error) { toast.error(getErrorMessage(error, "Anexos inválidos")); return; }
-                                      const ctx = selectedChat ? studentContexts[selectedChat.id] : null;
-                                      const content = interpolateTemplate(t.content, {
-                                        nome: studentName,
-                                        primeiro_nome: studentName.split(" ")[0] || "",
-                                        plano: ctx?.planName || "",
-                                        vencimento: ctx?.dueDate ? format(new Date(ctx.dueDate), "dd/MM/yyyy") : "",
-                                        valor: ctx?.planValue != null ? ctx.planValue.toLocaleString("pt-BR", { style: "currency", currency: "BRL" }) : "",
-                                        dias_restantes: ctx?.daysRemaining ?? "",
-                                      });
-                                      setNewMessage(content);
-                                      const pending = attachments.map((attachment) => ({ ...attachment, templateId: t.id }));
-                                      setTemplateAttachments(pending);
-                                      templateDraftsRef.current.set(`${effectiveCompanyId}:${selectedChatId}`, { text: content, attachments: pending, reply: replyingTo });
-                                      setShowTemplates(false);
-                                    }}
+                                    onClick={() => applyTemplate(t)}
                                   >
                                     <div className="flex items-center gap-2">
                                       <span className="text-sm font-medium text-foreground">{t.title}</span>

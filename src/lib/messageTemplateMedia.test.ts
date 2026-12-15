@@ -124,8 +124,8 @@ describe("message template attachment contract", () => {
 
 async function openNew() {
   const view = render(createElement(WhatsAppTemplates));
-  await screen.findByText("Nenhum template criado.");
-  fireEvent.click(screen.getByRole("button", { name: /Novo/ }));
+  await screen.findByText("Nenhuma mensagem rápida salva.");
+  fireEvent.click(screen.getByRole("button", { name: /Nova/ }));
   fireEvent.change(screen.getByLabelText("Título"), { target: { value: " Boas-vindas " } });
   return view;
 }
@@ -164,7 +164,7 @@ describe("WhatsApp template editor", () => {
     await waitFor(() => expect(mocks.error).toHaveBeenCalledWith("ACK lost"));
     mocks.maybeSingle.mockImplementationOnce(async () => ({ data: committed, error: null }));
     fireEvent.click(screen.getByRole("button", { name: "Criar" }));
-    await waitFor(() => expect(mocks.success).toHaveBeenCalledWith("Template criado"));
+    await waitFor(() => expect(mocks.success).toHaveBeenCalledWith("Mensagem rápida salva"));
     expect(mocks.insert).toHaveBeenCalledTimes(1);
     expect(mocks.remove).not.toHaveBeenCalled();
     expect(mocks.eq).toHaveBeenCalledWith("id", "00000000-0000-4000-8000-000000000001");
@@ -179,7 +179,7 @@ describe("WhatsApp template editor", () => {
     mocks.single.mockRejectedValueOnce(new Error("ACK lost"));
     mocks.maybeSingle.mockImplementationOnce(async () => ({ data: committed, error: null }));
     fireEvent.click(screen.getByRole("button", { name: "Criar" }));
-    await waitFor(() => expect(mocks.success).toHaveBeenCalledWith("Template criado"));
+    await waitFor(() => expect(mocks.success).toHaveBeenCalledWith("Mensagem rápida salva"));
     expect(mocks.error).not.toHaveBeenCalled();
     expect(mocks.remove).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -194,7 +194,7 @@ describe("WhatsApp template editor", () => {
     expect(mocks.upload).toHaveBeenCalledTimes(2);
     expect(mocks.sign).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "Criar" }));
-    await waitFor(() => expect(mocks.success).toHaveBeenCalledWith("Template criado"));
+    await waitFor(() => expect(mocks.success).toHaveBeenCalledWith("Mensagem rápida salva"));
     const payload = mocks.insert.mock.calls[0][0];
     expect(payload).toMatchObject({ id: "00000000-0000-4000-8000-000000000001", company_id: "company-a", name: "Boas-vindas", title: "Boas-vindas", content: "", shortcut: null });
     expect(payload).not.toHaveProperty("created_by");
@@ -243,7 +243,7 @@ describe("WhatsApp template editor", () => {
     expect(mocks.success).not.toHaveBeenCalled();
     expect(mocks.remove).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Criar" }));
-    await waitFor(() => expect(mocks.success).toHaveBeenCalledWith("Template criado"));
+    await waitFor(() => expect(mocks.success).toHaveBeenCalledWith("Mensagem rápida salva"));
   });
 
   it("excludes failed uploads while retaining successful files in a batch", async () => {
@@ -287,7 +287,7 @@ describe("WhatsApp template editor", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Editar Existente" }));
     fireEvent.change(screen.getByLabelText("Título"), { target: { value: "Renomeado" } });
     fireEvent.click(screen.getByRole("button", { name: "Salvar" }));
-    await waitFor(() => expect(mocks.success).toHaveBeenCalledWith("Template atualizado"));
+    await waitFor(() => expect(mocks.success).toHaveBeenCalledWith("Mensagem rápida atualizada"));
     expect(mocks.update).toHaveBeenCalledWith(expect.objectContaining({ name: "Renomeado", title: "Renomeado", attachments: [attachment] }));
     expect(mocks.eq).toHaveBeenCalledWith("id", "template-a");
     expect(mocks.eq).toHaveBeenCalledWith("company_id", "company-a");
@@ -335,14 +335,14 @@ describe("WhatsApp template editor", () => {
     render(createElement(WhatsAppTemplates));
     expect(await screen.findByText("Selecione uma empresa.")).toBeInTheDocument();
     expect(mocks.order).not.toHaveBeenCalled();
-    expect(screen.getByRole("button", { name: /Novo/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Nova/ })).toBeDisabled();
   });
 
   it("reports load and delete errors instead of false empty states or success", async () => {
     mocks.order.mockResolvedValueOnce({ data: null, error: { message: "read failed" } });
     render(createElement(WhatsAppTemplates));
     expect(await screen.findByText("Não foi possível carregar os templates.")).toBeInTheDocument();
-    expect(screen.queryByText("Nenhum template criado.")).not.toBeInTheDocument();
+    expect(screen.queryByText("Nenhuma mensagem rápida salva.")).not.toBeInTheDocument();
     mocks.order.mockResolvedValue({ data: [existingTemplate], error: null });
     fireEvent.click(screen.getByRole("button", { name: "Tentar novamente" }));
     fireEvent.click(await screen.findByRole("button", { name: "Excluir Existente" }));
