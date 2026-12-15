@@ -1,5 +1,4 @@
 import { sameWhatsAppRecipient } from '../../supabase/functions/_shared/whatsappIdentity';
-import { readEdgeError } from '@/lib/edgeError';
 // Primitivo compartilhado: "abrir o chat do aluno com uma mensagem pronta (rascunho)".
 // Usado pelos botões de Aniversário, Renovação e Envio de anamnese. NÃO envia sozinho — só pré-preenche
 // o painel persistente do WhatsApp, que consome cada pedido com um nonce. A rota só é fallback
@@ -117,11 +116,35 @@ function validAccessIdentity(data: { companyId?: unknown; studentId?: unknown; c
     && typeof data.stateFingerprint === 'string' && data.stateFingerprint.length > 0
     && typeof data.expiresAt === 'string' && Number.isFinite(Date.parse(data.expiresAt)) && Date.parse(data.expiresAt) > Date.now();
 }
+const STUDENT_LOGIN_ERRORS: Record<string, string> = {
+  student_login_contact_incomplete: 'O aluno não tem e-mail no cadastro. Cadastre o e-mail no lápis do perfil (ele é o login do app) e gere o acesso de novo.',
+  student_login_chat_ambiguous: 'O aluno tem mais de uma conversa de WhatsApp vinculada. Deixe vinculada só a conversa certa e tente de novo.',
+  student_login_contact_ownership_conflict: 'Este WhatsApp também aparece no cadastro de outro aluno da empresa. Corrija o cadastro duplicado antes de gerar o acesso.',
+  student_login_instance_mismatch: 'A conversa do aluno está ligada a uma conexão de WhatsApp que não é desta empresa. Reabra a conversa pela conexão atual.',
+  student_login_preflight_unavailable: 'Não foi possível verificar o cadastro agora. Tente de novo em instantes.',
+  student_login_scope_invalid: 'Empresa ou aluno inválido para esta ação. Recarregue a página e tente de novo.',
+  student_login_preflight_stale: 'O cadastro mudou desde a verificação. Gere o acesso de novo.',
+  student_login_preflight_required: 'A verificação do acesso expirou. Gere o acesso de novo.',
+  student_login_state_changed_after_generation: 'O cadastro mudou enquanto o acesso era gerado. Recarregue o aluno e gere o acesso de novo.',
+  student_login_send_uncertain: 'O WhatsApp não confirmou o envio. Confira a conversa antes de reenviar.',
+};
+/** E-mail is the student's app login: without it the server refuses before any credential exists. */
+export function studentLoginEmailReason(student: { email?: string | null }): string {
+  return student.email?.trim() ? '' : STUDENT_LOGIN_ERRORS.student_login_contact_incomplete;
+}
+/** Shows the server's specific refusal instead of the generic "destinatário" text. */
+export async function readStudentLoginError(error: any, data: any, fallback: string): Promise<string> {
+  let body: any = null;
+  try { if (error?.context && typeof error.context.json === 'function') body = await error.context.json(); } catch { /* corpo não-JSON */ }
+  const code = body?.code ?? data?.code;
+  if (typeof code === 'string' && STUDENT_LOGIN_ERRORS[code]) return STUDENT_LOGIN_ERRORS[code];
+  return body?.error || body?.details || body?.message || data?.error || error?.message || fallback;
+}
 /** Server read only: never requests credentials, a connection, or an outbound message. */
 export async function preflightStudentLoginAccess(input: StudentLoginAccessInput): Promise<StudentLoginAccessReady> {
   if (!input.companyId || !input.studentId) throw new Error('Empresa e aluno são obrigatórios para verificar o acesso.');
   const { data, error } = await supabase.functions.invoke('whatsapp-manager', { body: { action: 'preflight-student-login', ...input } });
-  if (error || data?.error) throw new Error(await readEdgeError(error, data) || 'Não foi possível verificar o destinatário.');
+  if (error || data?.error) throw new Error(await readStudentLoginError(error, data, 'Não foi possível verificar o destinatário.'));
   if (!data || data.ready !== true || !validAccessIdentity(data, input) || typeof data.preflightToken !== 'string' || !data.preflightToken) {
     throw new Error('O servidor não confirmou identidade, cadastro e conversa. Nenhuma credencial foi solicitada.');
   }
@@ -134,7 +157,7 @@ export async function generateStudentLoginAccess(input: StudentLoginAccessInput)
     action: 'generate-login-credentials', student_id: ready.studentId, company_id: ready.companyId,
     chat_id: ready.chatId, remote_jid: ready.remoteJid, preflight_token: ready.preflightToken,
   } });
-  if (error || data?.error) throw new Error(await readEdgeError(error, data) || 'Não foi possível gerar o acesso.');
+  if (error || data?.error) throw new Error(await readStudentLoginError(error, data, 'Não foi possível gerar o acesso.'));
   if (!data || !validAccessIdentity(data, { ...input, chatId: ready.chatId, remoteJid: ready.remoteJid })
     || typeof data.email !== 'string' || !data.email.trim() || typeof data.password !== 'string' || !data.password
     || typeof data.loginSendToken !== 'string' || !data.loginSendToken) {
