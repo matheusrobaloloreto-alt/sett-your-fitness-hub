@@ -69,21 +69,31 @@ export function canShareFiles(): boolean {
   return typeof navigator !== "undefined" && typeof navigator.share === "function" && typeof navigator.canShare === "function";
 }
 
-/** Compartilha o arquivo (WhatsApp, e-mail, Drive…) pelo menu do sistema; sem suporte, baixa. */
-export async function shareMedia(src: string, fileName: string, mime?: string | null): Promise<"shared" | "downloaded" | "cancelled"> {
+export async function prepareMediaFile(src: string, fileName: string, mime?: string | null): Promise<File> {
   const blob = await fetchBlob(src);
-  const file = new File([blob], fileName, { type: baseMime(mime) || blob.type || "application/octet-stream" });
-  if (canShareFiles() && navigator.canShare({ files: [file] })) {
-    try {
-      await navigator.share({ files: [file], title: fileName });
-      return "shared";
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") return "cancelled";
-      throw error;
-    }
+  return new File([blob], fileName, { type: baseMime(mime) || blob.type || "application/octet-stream" });
+}
+
+export type ShareResult = "shared" | "downloaded" | "cancelled" | "needs_tap";
+
+/**
+ * Compartilha o arquivo (WhatsApp, e-mail, Drive…) pelo menu do sistema; sem suporte, baixa.
+ * O navegador só abre o menu logo após um toque: se o download demorou e o toque
+ * expirou, devolve "needs_tap" para a tela pedir um segundo toque com o arquivo pronto.
+ */
+export async function shareFile(file: File): Promise<ShareResult> {
+  if (!canShareFiles() || !navigator.canShare({ files: [file] })) {
+    saveBlob(file, file.name);
+    return "downloaded";
   }
-  saveBlob(blob, fileName);
-  return "downloaded";
+  try {
+    await navigator.share({ files: [file], title: file.name });
+    return "shared";
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "AbortError") return "cancelled";
+    if (error instanceof DOMException && error.name === "NotAllowedError") return "needs_tap";
+    throw error;
+  }
 }
 
 export type ExportableMessage = {
