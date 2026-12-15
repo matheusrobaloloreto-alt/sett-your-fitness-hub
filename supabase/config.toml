@@ -93,3 +93,6 @@ verify_jwt = false
 # The handler additionally validates the session with Auth.getUser and requires
 # the database master role before accessing shared drafts or paid generation.
 verify_jwt = true
+
+[functions.whatsapp-scheduled-dispatch]
+verify_jwt = false

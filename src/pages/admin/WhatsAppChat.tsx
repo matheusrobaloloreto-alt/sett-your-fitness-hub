@@ -24,13 +24,16 @@ import {
   MessageCircle, ChevronDown, Tag, Trash2, Reply, Activity,
   ArrowLeft, Loader2, Maximize2, Minimize2,
   PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, RefreshCw,
-  ClipboardList, Smile, Sticker, FileDown,
+  ClipboardList, Smile, Sticker, FileDown, Inbox, AlarmClock,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { format, differenceInDays, isSameDay, isToday, isYesterday } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { toast } from "sonner";
 import { WhatsAppMediaActions } from "@/components/WhatsAppMediaActions";
+import { AttendanceControls, ChatNotesButton, ChatReminderButton, ScheduleMessageButton, ScheduledMessagesStrip } from "@/components/WhatsAppAttendance";
+import { useWhatsAppReminders } from "@/hooks/useWhatsAppReminders";
+import { ATTENDANCE_STATUS, attendanceStatusOf, matchesAttendanceFilter, type AttendanceFilter } from "@/lib/whatsappAttendance";
 import { buildConversationText, conversationFileName, mediaFileName, saveBlob, type ExportableMessage } from "@/lib/whatsappExport";
 import { useAuth } from "@/hooks/useAuth";
 import { useMaster } from "@/contexts/MasterContext";
@@ -89,6 +92,8 @@ type Chat = {
   contact_photo: string | null;
   category: string | null;
   history_synced_at: string | null;
+  attendance_status?: string | null;
+  assigned_user_id?: string | null;
   student?: {
     full_name: string;
     whatsapp: string | null;
@@ -564,6 +569,8 @@ export default function WhatsAppChat({
   const [scopeFilter, setScopeFilter] = useState<ChatScopeFilter>("all");
   const [statusFilter, setStatusFilter] = useState<ChatStatusFilter>("all");
   const [mineOnly, setMineOnly] = useState(false);
+  const [attendanceFilter, setAttendanceFilter] = useState<AttendanceFilter>("all");
+  const [scheduledRefreshKey, setScheduledRefreshKey] = useState(0);
   const [noWorkoutOnly, setNoWorkoutOnly] = useState(false);
   const [sendingAttachment, setSendingAttachment] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
@@ -1226,6 +1233,20 @@ export default function WhatsAppChat({
     const { data } = await query;
     if (data) setAvailableLabels(data as LabelItem[]);
   }, [effectiveCompanyId]);
+
+  const openChatFromReminder = useCallback((chatId: string) => {
+    setSelectedChatId(chatId);
+    setEditingName(false);
+  }, []);
+  const {
+    reminders: chatReminders,
+    dueChatIds: dueReminderChatIds,
+    dueCount: dueReminderCount,
+    reload: reloadReminders,
+  } = useWhatsAppReminders(effectiveCompanyId, user?.id, openChatFromReminder);
+  const patchChat = useCallback((chatId: string, patch: Partial<Chat>) => {
+    setChats((prev) => prev.map((chat) => (chat.id === chatId ? { ...chat, ...patch } : chat)));
+  }, []);
 
   const loadTeamMembers = useCallback(async () => {
     if (!effectiveCompanyId) {
@@ -2463,6 +2484,7 @@ export default function WhatsAppChat({
     if (scopeFilter === "unread" && (c.unread_count || 0) === 0) return false;
     if (scopeFilter === "groups" && !c.remote_jid.includes("@g.us")) return false;
     if (mineOnly && c.student?.assigned_trainer_id !== user?.id) return false;
+    if (!matchesAttendanceFilter(c, attendanceFilter, { userId: user?.id, dueReminderChatIds })) return false;
     if (noWorkoutOnly) {
       const labels = chatLabels[c.id] || [];
       if (!labels.includes("Aguardando Treino")) return false;
@@ -3011,6 +3033,31 @@ export default function WhatsAppChat({
                 </DropdownMenu>
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
+                    <Button variant={attendanceFilter !== "all" ? "default" : "ghost"} size="sm" className="relative h-7 text-xs" aria-label="Filtrar por atendimento">
+                      <Inbox className="h-3 w-3 mr-1" />
+                      {{ all: "Atendimento", mine: "Minhas", open: "Abertas", waiting: "Aguardando", resolved: "Resolvidas", reminders: "Retornos" }[attendanceFilter]}
+                      {dueReminderCount > 0 && <span className="ml-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold text-white">{dueReminderCount}</span>}
+                      <ChevronDown className="h-3 w-3 ml-1" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start">
+                    {([
+                      ["all", "Todas"],
+                      ["mine", "Minhas conversas"],
+                      ["open", "Abertas"],
+                      ["waiting", "Aguardando aluno"],
+                      ["resolved", "Resolvidas"],
+                      ["reminders", "Retornos para agora"],
+                    ] as [AttendanceFilter, string][]).map(([value, label]) => (
+                      <DropdownMenuItem key={value} onClick={() => setAttendanceFilter(value)} className={cn(attendanceFilter === value && "bg-accent")}>
+                        {label}
+                        {value === "reminders" && dueReminderCount > 0 && <Badge className="ml-auto h-5 min-w-5 bg-amber-500 text-[10px] text-white hover:bg-amber-500">{dueReminderCount}</Badge>}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
                     <Button variant={statusFilter !== "all" ? "default" : "ghost"} size="sm" className="h-7 text-xs">
                       <Tag className="h-3 w-3 mr-1" />
                       {currentStatusFilterLabel}
@@ -3175,6 +3222,23 @@ export default function WhatsAppChat({
                             )}
                           </div>
                           <p className="text-xs text-muted-foreground line-clamp-2 mt-0.5">{chat.lastMessage || "Sem mensagens"}</p>
+                          {(attendanceStatusOf(chat.attendance_status) !== "open" || chat.assigned_user_id || dueReminderChatIds.has(chat.id)) && (
+                            <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px]">
+                              {attendanceStatusOf(chat.attendance_status) !== "open" && (
+                                <span className={cn("rounded-full px-1.5 py-0.5 font-medium", ATTENDANCE_STATUS[attendanceStatusOf(chat.attendance_status)].className)}>
+                                  {ATTENDANCE_STATUS[attendanceStatusOf(chat.attendance_status)].short}
+                                </span>
+                              )}
+                              {chat.assigned_user_id && (
+                                <span className="rounded-full bg-muted px-1.5 py-0.5 text-muted-foreground">
+                                  {chat.assigned_user_id === user?.id ? "Comigo" : (teamMembers.find((member) => member.user_id === chat.assigned_user_id)?.full_name.split(" ")[0] || "Equipe")}
+                                </span>
+                              )}
+                              {dueReminderChatIds.has(chat.id) && (
+                                <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500 px-1.5 py-0.5 font-medium text-white"><AlarmClock className="h-2.5 w-2.5" />Retornar</span>
+                              )}
+                            </div>
+                          )}
                           {(labels.length > 0 || (chatCustomLabels[chat.id] || []).length > 0) && (
                             <div className="flex gap-1 mt-1 flex-wrap">
                               {labels.includes("Aguardando Treino") && <Badge variant="destructive" className="text-[10px] h-4 px-1.5"><AlertTriangle className="h-2.5 w-2.5 mr-0.5" />Aguardando Treino</Badge>}
@@ -3364,8 +3428,13 @@ export default function WhatsAppChat({
                       </div>
                     )}
                     <p className="truncate text-xs text-muted-foreground">{formatPhone(selectedChat.remote_jid) || selectedChat.remote_jid.replace(/@.*$/, "")}</p>
+                    <div className="mt-1">
+                      <AttendanceControls chat={selectedChat} members={teamMembers} onPatch={patchChat} />
+                    </div>
                   </div>
                   <div className="flex max-w-[48%] shrink-0 items-center justify-end gap-1 overflow-hidden min-[420px]:max-w-[56%] sm:max-w-none sm:flex-wrap sm:overflow-visible">
+                    <ChatNotesButton key={`notes-${selectedChat.id}`} chatId={selectedChat.id} userId={user?.id} authorNames={senderNames} canDeleteAny={canFilterByTrainer} />
+                    <ChatReminderButton key={`reminder-${selectedChat.id}`} chatId={selectedChat.id} members={teamMembers} userId={user?.id} reminders={chatReminders} onChanged={() => void reloadReminders()} />
                     <Button
                       variant="outline"
                       size="sm"
@@ -3811,6 +3880,7 @@ export default function WhatsAppChat({
                     className="hidden"
                     onChange={handleStickerUpload}
                   />
+                  {selectedChat && <ScheduledMessagesStrip key={`scheduled-${selectedChat.id}`} chatId={selectedChat.id} refreshKey={scheduledRefreshKey} />}
                   {isRecording ? (
                     <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-destructive/30 bg-destructive/5 p-1.5">
                       <div className="flex min-w-0 flex-1 items-center gap-2 px-2">
@@ -3932,6 +4002,16 @@ export default function WhatsAppChat({
                           </div>
                         )}
                       </div>
+                      {!editingMessage && selectedChat && (
+                        <ScheduleMessageButton
+                          key={`schedule-${selectedChat.id}`}
+                          chat={selectedChat}
+                          text={newMessage}
+                          signMessages={signMessages}
+                          disabled={sending || sendingAttachment || templateAttachments.length > 0 || Boolean(replyingTo) || Boolean(loginDraftRef.current) || Boolean(activeEventDraft)}
+                          onScheduled={() => { setNewMessage(""); setScheduledRefreshKey((key) => key + 1); }}
+                        />
+                      )}
 	                      <Button
                         onClick={editingMessage ? handleSaveMessageEdit : handleSend}
                         disabled={feedbackQuoteLoading || sending || sendingAttachment || editingSaving || (!newMessage.trim() && (Boolean(editingMessage) || templateAttachments.length === 0))}
