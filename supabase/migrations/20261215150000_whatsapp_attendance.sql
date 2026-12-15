@@ -206,6 +206,7 @@ create table if not exists public.whatsapp_scheduled_messages (
   chat_id uuid not null references public.whatsapp_chats(id) on delete cascade,
   created_by uuid references auth.users(id) on delete set null default auth.uid(),
   content text not null check (char_length(btrim(content)) between 1 and 4096),
+  sign_messages boolean not null default false,
   send_at timestamptz not null,
   status text not null default 'pending'
     check (status in ('pending', 'sending', 'sent', 'failed', 'cancelled')),
@@ -232,8 +233,8 @@ begin
     return new;
   end if;
   -- Apagar o autor ("on delete set null") só zera referências; nada mais muda.
-  if tg_op = 'UPDATE' and row(new.content, new.send_at, new.status, new.attempts, new.claimed_at, new.sent_at, new.error_code)
-       is not distinct from row(old.content, old.send_at, old.status, old.attempts, old.claimed_at, old.sent_at, old.error_code)
+  if tg_op = 'UPDATE' and row(new.content, new.sign_messages, new.send_at, new.status, new.attempts, new.claimed_at, new.sent_at, new.error_code)
+       is not distinct from row(old.content, old.sign_messages, old.send_at, old.status, old.attempts, old.claimed_at, old.sent_at, old.error_code)
      and (new.created_by is not distinct from old.created_by or public.whatsapp_attendance_ref_released(old.created_by, new.created_by))
      and (new.cancelled_by is not distinct from old.cancelled_by or public.whatsapp_attendance_ref_released(old.cancelled_by, new.cancelled_by)) then
     return new;

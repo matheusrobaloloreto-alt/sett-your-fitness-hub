@@ -1,4 +1,5 @@
 import { dispatchMessageSequence } from "../_shared/message-sequence.ts";
+import { formatSignedWhatsAppMessage, normalizeWhatsAppSignatureName } from "../_shared/whatsappSignature.ts";
 
 export type ScheduledRow = {
   id: string;
@@ -6,6 +7,7 @@ export type ScheduledRow = {
   chat_id: string;
   created_by: string | null;
   content: string;
+  sign_messages?: boolean | null;
   send_at: string;
   attempts: number;
 };
@@ -75,13 +77,27 @@ export async function dispatchScheduledMessage(args: {
     return "failed";
   }
 
+  // Mesma assinatura do envio imediato ("Assinar mensagens"), com o nome de quem agendou.
+  let text = row.content;
+  if (row.sign_messages) {
+    const profile = row.created_by
+      ? await admin.from("profiles").select("full_name").eq("user_id", row.created_by).maybeSingle()
+      : { data: null, error: null };
+    const name = normalizeWhatsAppSignatureName(String(profile.data?.full_name || ""));
+    if (profile.error || !name) {
+      await finish(admin, row, "failed", "signature_name_missing");
+      return "failed";
+    }
+    text = formatSignedWhatsAppMessage(row.content, name);
+  }
+
   try {
     await (args.dispatch ?? dispatchMessageSequence)({
       admin,
       companyId: row.company_id,
       chatId: chat.id,
       occurrence: `scheduled:${row.id}`,
-      parts: [{ id: "text", type: "text", text: row.content }],
+      parts: [{ id: "text", type: "text", text }],
       recipient: chat.remote_jid,
       instanceName: instance.instance_name,
       evoUrl: args.evoUrl,

@@ -121,6 +121,7 @@ const SCHEDULE_ERRORS: Record<string, string> = {
   dispatch_uncertain: "envio incerto; confira a conversa antes de reenviar",
   max_attempts: "várias tentativas falharam",
   whatsapp_provider_not_configured: "o WhatsApp não está configurado",
+  signature_name_missing: "falta o seu nome no perfil para assinar a mensagem",
 };
 
 export function scheduleErrorText(code: string | null | undefined): string {

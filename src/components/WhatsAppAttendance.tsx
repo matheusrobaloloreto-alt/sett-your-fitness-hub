@@ -251,9 +251,10 @@ export function ChatReminderButton({ chatId, members, userId, reminders, onChang
 }
 
 /** Botão ao lado do "Enviar": agenda o texto digitado para depois. */
-export function ScheduleMessageButton({ chat, text, disabled, onScheduled }: {
+export function ScheduleMessageButton({ chat, text, signMessages, disabled, onScheduled }: {
   chat: AttendanceChat;
   text: string;
+  signMessages?: boolean;
   disabled?: boolean;
   onScheduled: () => void;
 }) {
@@ -267,7 +268,7 @@ export function ScheduleMessageButton({ chat, text, disabled, onScheduled }: {
     const at = fromLocalInputValue(when);
     if (!at || at.getTime() < Date.now()) { toast.error("Escolha um horário a partir de agora."); return; }
     setSaving(true);
-    const { error } = await supabase.from("whatsapp_scheduled_messages").insert({ chat_id: chat.id, content, send_at: at.toISOString() });
+    const { error } = await supabase.from("whatsapp_scheduled_messages").insert({ chat_id: chat.id, content, sign_messages: Boolean(signMessages), send_at: at.toISOString() });
     setSaving(false);
     if (error) { toast.error(attendanceDbError(error, "Não foi possível agendar a mensagem.")); return; }
     toast.success(`Mensagem agendada para ${formatWhen(at.toISOString())}.`);
@@ -294,7 +295,9 @@ export function ScheduleMessageButton({ chat, text, disabled, onScheduled }: {
         <p className="text-sm font-semibold">Agendar envio</p>
         <p className="line-clamp-4 whitespace-pre-wrap break-words rounded-lg bg-muted p-2 text-xs">{content}</p>
         <WhenPicker value={when} onChange={setWhen} />
-        <p className="text-[11px] text-muted-foreground">A mensagem sai sozinha no horário, mesmo com o app fechado, com o seu nome como remetente.</p>
+        <p className="text-[11px] text-muted-foreground">
+          A mensagem sai sozinha no horário, mesmo com o app fechado, com o seu nome como remetente{signMessages ? " e assinada" : ""}.
+        </p>
         <Button size="sm" className="w-full" onClick={() => void schedule()} disabled={saving || !when || !content}>
           {saving ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : null}Agendar
         </Button>

@@ -39,10 +39,13 @@ export function useWhatsAppReminders(companyId: string | null | undefined, userI
   useEffect(() => {
     const tick = () => setNow(new Date());
     const timer = window.setInterval(tick, 30_000);
+    // Lembretes criados por colegas para mim chegam com a tela aberta.
+    const refresh = window.setInterval(() => void reload(), 60_000);
     const onFocus = () => { tick(); void reload(); };
     window.addEventListener("focus", onFocus);
     return () => {
       window.clearInterval(timer);
+      window.clearInterval(refresh);
       window.removeEventListener("focus", onFocus);
     };
   }, [reload]);

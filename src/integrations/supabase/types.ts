@@ -8932,6 +8932,7 @@ export type Database = {
           error_code: string | null
           id: string
           send_at: string
+          sign_messages: boolean
           sent_at: string | null
           status: string
           updated_at: string
@@ -8949,6 +8950,7 @@ export type Database = {
           id?: string
           send_at: string
           sent_at?: string | null
+          sign_messages?: boolean
           status?: string
           updated_at?: string
         }
@@ -8965,6 +8967,7 @@ export type Database = {
           id?: string
           send_at?: string
           sent_at?: string | null
+          sign_messages?: boolean
           status?: string
           updated_at?: string
         }

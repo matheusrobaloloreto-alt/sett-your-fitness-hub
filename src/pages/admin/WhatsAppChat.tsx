@@ -3993,6 +3993,7 @@ export default function WhatsAppChat({
                           key={`schedule-${selectedChat.id}`}
                           chat={selectedChat}
                           text={newMessage}
+                          signMessages={signMessages}
                           disabled={sending || sendingAttachment || templateAttachments.length > 0 || Boolean(replyingTo) || Boolean(loginDraftRef.current) || Boolean(activeEventDraft)}
                           onScheduled={() => { setNewMessage(""); setScheduledRefreshKey((key) => key + 1); }}
                         />

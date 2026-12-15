@@ -94,3 +94,17 @@ Deno.test("códigos de erro nunca carregam texto do provedor", () => {
   assertEquals(scheduledErrorCode(new Error("dispatch_uncertain")), "dispatch_uncertain");
   assertEquals(scheduledErrorCode(new Error("Falha 500: {\"token\":\"x\"}")), "dispatch_failed");
 });
+
+Deno.test("assina com o nome de quem agendou quando 'Assinar mensagens' estava ligado", async () => {
+  const row = { ...baseRow(), sign_messages: true };
+  const tables = baseTables(row);
+  tables.profiles = [{ user_id: "u1", full_name: "Ana Souza" }];
+  const { admin } = fakeAdmin(tables);
+  let text = "";
+  assertEquals(await dispatchScheduledMessage({ admin, row, evoUrl: "https://evo", evoKey: "k", dispatch: async (args) => { text = args.parts[0].text; } }), "sent");
+  assertEquals(text, "*Ana Souza*\nOi!");
+
+  const noName = fakeAdmin(baseTables(row));
+  assertEquals(await dispatchScheduledMessage({ admin: noName.admin, row, evoUrl: "https://evo", evoKey: "k", dispatch: async () => { throw new Error("should not send"); } }), "failed");
+  assertEquals(noName.updates.at(-1)?.values.error_code, "signature_name_missing");
+});
