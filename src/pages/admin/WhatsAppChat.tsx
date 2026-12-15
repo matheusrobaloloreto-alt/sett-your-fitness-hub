@@ -575,6 +575,8 @@ export default function WhatsAppChat({
   }, []);
   const [searchTerm, setSearchTerm] = useState("");
   const [contactNames, setContactNames] = useState<Record<string, string>>({});
+  // Fotos do WhatsApp só para exibir (por remote_jid), quando a conversa ainda não tem cópia guardada.
+  const [contactPhotos, setContactPhotos] = useState<Record<string, string>>({});
   const [senderNames, setSenderNames] = useState<Record<string, string>>({});
   const [studentContexts, setStudentContexts] = useState<Record<string, StudentContext>>({});
   const [chatLabels, setChatLabels] = useState<Record<string, string[]>>({});
@@ -1077,11 +1079,7 @@ export default function WhatsAppChat({
       }
 
       setContactNames(nameMap);
-      if (Object.keys(photoMap).length > 0) {
-        setChats((prev) => prev.map((chat) => (
-          !chat.contact_photo && photoMap[chat.remote_jid] ? { ...chat, contact_photo: photoMap[chat.remote_jid] } : chat
-        )));
-      }
+      setContactPhotos(photoMap);
     } catch (err) {
       console.error("Error loading contacts:", err);
     }
@@ -1272,7 +1270,7 @@ export default function WhatsAppChat({
   const togglePinnedChat = useCallback(async (chatId: string) => {
     if (!user?.id) return;
     const wasPinned = Boolean(pinnedAt[chatId]);
-    const previous = pinnedAt;
+    const previousAt = pinnedAt[chatId];
     setPinnedAt((current) => {
       const next = { ...current };
       if (wasPinned) delete next[chatId];
@@ -1281,9 +1279,15 @@ export default function WhatsAppChat({
     });
     const { error } = wasPinned
       ? await supabase.from("whatsapp_chat_pins").delete().eq("chat_id", chatId).eq("user_id", user.id)
-      : await supabase.from("whatsapp_chat_pins").insert({ chat_id: chatId });
+      : await supabase.from("whatsapp_chat_pins").upsert({ chat_id: chatId }, { onConflict: "user_id,chat_id", ignoreDuplicates: true });
     if (error) {
-      setPinnedAt(previous);
+      // Desfaz só esta conversa (outra fixação feita ao mesmo tempo continua valendo).
+      setPinnedAt((current) => {
+        const next = { ...current };
+        if (previousAt) next[chatId] = previousAt;
+        else delete next[chatId];
+        return next;
+      });
       toast.error(wasPinned ? "Não foi possível desafixar a conversa." : "Não foi possível fixar a conversa.");
     }
   }, [pinnedAt, user?.id]);
@@ -1407,15 +1411,22 @@ export default function WhatsAppChat({
       if (document.visibilityState === "visible") {
         scheduleStudentDataRefresh();
         refreshChatLabels();
+        scheduleChatsRefresh();
       }
     };
+    // O tempo real atualiza só a linha da conversa; dados do aluno (responsável, status do
+    // funil) vêm de outra tabela. Recarrega a lista ao voltar para a aba e a cada minuto.
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === "visible") scheduleChatsRefresh();
+    }, 60_000);
     window.addEventListener("focus", refreshWhenVisible);
     document.addEventListener("visibilitychange", refreshWhenVisible);
     return () => {
+      window.clearInterval(interval);
       window.removeEventListener("focus", refreshWhenVisible);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [scheduleStudentDataRefresh, refreshChatLabels]);
+  }, [scheduleStudentDataRefresh, refreshChatLabels, scheduleChatsRefresh]);
   // Each request is consumed exactly once. The panel stays mounted between
   // openings, so a new requestId must replace both the selected chat and draft.
   useEffect(() => {
@@ -2425,7 +2436,7 @@ export default function WhatsAppChat({
   }, [effectiveCompanyId]);
 
   const renderAvatar = (chat: Chat, size = "h-10 w-10") => {
-    const photo = chat.contact_photo;
+    const photo = chat.contact_photo || contactPhotos[chat.remote_jid] || null;
     return (
       <div className={cn(size, "shrink-0 overflow-hidden rounded-full bg-muted flex items-center justify-center")}>
         {photo && !failedAvatarUrls[photo] ? (
@@ -2492,12 +2503,12 @@ export default function WhatsAppChat({
 
   useEffect(() => {
     const missingPhotoChats = chats
-      .filter((chat) => !chat.contact_photo && !isGroup(chat))
+      .filter((chat) => !chat.contact_photo && !contactPhotos[chat.remote_jid] && !isGroup(chat))
       .slice(0, 16);
     for (const chat of missingPhotoChats) {
       void fetchChatPhoto(chat.id);
     }
-  }, [chats, fetchChatPhoto]);
+  }, [chats, contactPhotos, fetchChatPhoto]);
 
   const selectableCategories = [...categories, DEFAULT_CATEGORY]
     .concat(
