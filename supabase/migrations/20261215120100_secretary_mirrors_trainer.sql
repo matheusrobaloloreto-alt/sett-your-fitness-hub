@@ -4,7 +4,8 @@
 -- (enforce_student_staff_assignment, get_company_student_staff_directory), governança e
 -- has_staff_permission/set_staff_permission (dashboard completo para treinadores).
 -- Cada troca exige exatamente uma ocorrência do texto atual; se produção divergir, a
--- migração aborta inteira.
+-- migração aborta inteira. Inclui também as funções em commercial_private (cadastro fiscal,
+-- cadência de contato, condições semanais e painel da empresa).
 
 do $mig$
 declare
@@ -15,36 +16,57 @@ declare
 begin
   for r in
     select * from (values
-      ('agenda_availability_staff',
+      ('public', 'agenda_availability_staff',
        $o$public.has_role(auth.uid(),'trainer'::public.app_role)$o$,
        $n$public.has_role(auth.uid(),'trainer'::public.app_role) or public.has_role(auth.uid(),'secretary'::public.app_role)$n$),
-      ('operations_staff',
+      ('public', 'operations_staff',
        $o$public.has_role(auth.uid(),'trainer'::public.app_role)$o$,
        $n$public.has_role(auth.uid(),'trainer'::public.app_role) or public.has_role(auth.uid(),'secretary'::public.app_role)$n$),
-      ('is_company_staff',
+      ('public', 'is_company_staff',
        $o$'trainer'::public.app_role
 $o$,
        $n$'trainer'::public.app_role,
               'secretary'::public.app_role
 $n$),
-      ('claim_student_login_access_v1',
+      ('public', 'claim_student_login_access_v1',
        $o$('admin','master','coordinator','trainer')$o$,
        $n$('admin','master','coordinator','trainer','secretary')$n$),
-      ('get_user_role',
+      ('public', 'get_user_role',
        $o$WHEN 'trainer' THEN 4 WHEN 'student' THEN 5$o$,
        $n$WHEN 'trainer' THEN 4 WHEN 'secretary' THEN 5 WHEN 'student' THEN 6$n$),
-      ('save_company_automation_graph',
+      ('public', 'save_company_automation_graph',
        $o$ur.role in ('coordinator'::public.app_role,'trainer'::public.app_role)$o$,
        $n$ur.role in ('coordinator'::public.app_role,'trainer'::public.app_role,'secretary'::public.app_role)$n$),
-      ('can_edit_company_appearance',
+      ('public', 'can_edit_company_appearance',
        $o$or (permission.role = 'trainer' and public.has_role(auth.uid(), 'trainer'::public.app_role))$o$,
        $n$or (permission.role = 'trainer' and public.has_role(auth.uid(), 'trainer'::public.app_role))
-          or (permission.role = 'secretary' and public.has_role(auth.uid(), 'secretary'::public.app_role))$n$)
-    ) as t(fn, old_text, new_text)
+          or (permission.role = 'secretary' and public.has_role(auth.uid(), 'secretary'::public.app_role))$n$),
+      -- Cadastro fiscal / conversão de lead (prepare_registration_link_atomic, convert_lead_to_fiscal_atomic).
+      ('commercial_private', 'registration_actor_allowed',
+       $o$public.has_role(_actor,'trainer'::public.app_role)$o$,
+       $n$public.has_role(_actor,'trainer'::public.app_role) or public.has_role(_actor,'secretary'::public.app_role)$n$),
+      -- Cadência de contato (cartões de conversas sem resposta) e condições semanais.
+      ('commercial_private', 'contact_cadence_message_times',
+       $o$actor.role in ('trainer', 'coordinator')$o$,
+       $n$actor.role in ('trainer', 'coordinator', 'secretary')$n$),
+      ('public', 'operational_contact_cadence_status',
+       $o$ARRAY['trainer'::app_role, 'coordinator'::app_role]$o$,
+       $n$ARRAY['trainer'::app_role, 'coordinator'::app_role, 'secretary'::app_role]$n$),
+      ('commercial_private', 'guard_weekly_contact_conditions_write',
+       $o$ur.role in ('coordinator', 'trainer')$o$,
+       $n$ur.role in ('coordinator', 'trainer', 'secretary')$n$),
+      -- Painel da empresa: acesso e nomes da equipe.
+      ('commercial_private', 'get_company_dashboard_snapshot',
+       $o$ur.role in ('admin'::public.app_role, 'coordinator'::public.app_role, 'trainer'::public.app_role)$o$,
+       $n$ur.role in ('admin'::public.app_role, 'coordinator'::public.app_role, 'trainer'::public.app_role, 'secretary'::public.app_role)$n$),
+      ('commercial_private', 'get_company_dashboard_snapshot',
+       $o$ur.role in ('admin','coordinator','trainer')$o$,
+       $n$ur.role in ('admin','coordinator','trainer','secretary')$n$)
+    ) as t(schema_name, fn, old_text, new_text)
   loop
     select p.oid into strict v_oid
       from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-     where n.nspname = 'public' and p.proname = r.fn;
+     where n.nspname = r.schema_name and p.proname = r.fn;
     v_def := pg_get_functiondef(v_oid);
     v_hits := (length(v_def) - length(replace(v_def, r.old_text, ''))) / length(r.old_text);
     if v_hits <> 1 then
