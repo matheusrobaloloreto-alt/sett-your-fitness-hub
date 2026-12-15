@@ -12,7 +12,7 @@ function formatDate(value: string) {
 export function enrollmentDeletionBlockers(enrollment: DeletableEnrollment, cycles: LinkedCycle[]): string[] {
   const blockers: string[] = [];
   if (enrollment.payment_date) blockers.push(`Pagamento registrado em ${formatDate(enrollment.payment_date)}`);
-  else if (enrollment.payment_status === "paid") blockers.push("Pagamento confirmado");
+  else if (String(enrollment.payment_status ?? "").toLowerCase() === "paid") blockers.push("Pagamento confirmado");
   const linked = cycles.filter((cycle) => cycle.enrollment_id === enrollment.id);
   if (linked.length > 0) {
     const completed = linked.filter((cycle) => cycle.status === "completed").length;

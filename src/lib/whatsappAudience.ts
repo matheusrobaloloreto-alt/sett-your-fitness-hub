@@ -1,3 +1,4 @@
+import { businessDateYmd } from "@/lib/businessDate";
 import { normalizeSalesStage, type FunnelStageStudent } from "@/lib/salesFunnelView";
 
 export type WhatsAppStatusFilter = "all" | "active" | "leads" | "renewal" | "pending" | "assessment";
@@ -14,15 +15,13 @@ type CycleWindow = {
 
 const DAY_MS = 86_400_000;
 
-function dateOnly(value: Date) {
-  return new Date(Date.UTC(value.getUTCFullYear(), value.getUTCMonth(), value.getUTCDate()));
-}
-
 export function daysUntilDate(endDate: string | null | undefined, now = new Date()): number | null {
   if (!endDate) return null;
   const parsed = new Date(`${endDate}T00:00:00Z`);
   if (Number.isNaN(parsed.getTime())) return null;
-  return Math.ceil((parsed.getTime() - dateOnly(now).getTime()) / DAY_MS);
+  // "Hoje" no fuso da empresa (mesma data da lista de alunos), não em UTC.
+  const today = Date.parse(`${businessDateYmd(now)}T00:00:00Z`);
+  return Math.ceil((parsed.getTime() - today) / DAY_MS);
 }
 
 export const DEFAULT_RENEWAL_NOTICE_DAYS = 7;

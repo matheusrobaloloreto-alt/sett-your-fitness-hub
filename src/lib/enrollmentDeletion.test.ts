@@ -17,3 +17,7 @@ it("returns nothing for an empty enrollment", () => {
   expect(enrollmentDeletionBlockers({ id: "e1", payment_status: "paid" }, [{ enrollment_id: "e1", status: "pending" }]))
     .toEqual(["Pagamento confirmado", "1 ciclo de treino"]);
 });
+
+it("treats the payment status case-insensitively, like the database guard", () => {
+  expect(enrollmentDeletionBlockers({ id: "e1", payment_status: "PAID" }, [])).toEqual(["Pagamento confirmado"]);
+});

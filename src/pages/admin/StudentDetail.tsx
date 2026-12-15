@@ -465,6 +465,8 @@ export default function StudentDetail() {
     type: "activate" | "deactivate" | "delete";
   } | null>(null);
   const [enrollmentActionSaving, setEnrollmentActionSaving] = useState(false);
+  // Recusa do banco ao excluir (vínculo que a tela não enxerga): vira mais um motivo no diálogo.
+  const [enrollmentDeleteRefusal, setEnrollmentDeleteRefusal] = useState<{ enrollmentId: string; message: string } | null>(null);
 
   // Edit student dialog state
   const [editStudentOpen, setEditStudentOpen] = useState(false);
@@ -1161,6 +1163,7 @@ export default function StudentDetail() {
       });
     setEnrollmentActionSaving(false);
     if (error) {
+      if (type === "delete") setEnrollmentDeleteRefusal({ enrollmentId: enrollment.id, message: error.message });
       toast({ title: "Não foi possível alterar a matrícula", description: error.message, variant: "destructive" });
       return;
     }
@@ -1493,7 +1496,10 @@ export default function StudentDetail() {
   const canManageEnrollment = (enrollment: Enrollment) =>
     canManageStudent && enrollments.some((row) => row.id === enrollment.id);
   const enrollmentDeleteBlockers = enrollmentAction?.type === "delete"
-    ? enrollmentDeletionBlockers(enrollmentAction.enrollment, rawCycles)
+    ? [
+      ...enrollmentDeletionBlockers(enrollmentAction.enrollment, rawCycles),
+      ...(enrollmentDeleteRefusal?.enrollmentId === enrollmentAction.enrollment.id ? [enrollmentDeleteRefusal.message] : []),
+    ]
     : [];
 
   const inactiveCurrentPrescription = enrollments.find((enrollment) =>
@@ -3021,7 +3027,9 @@ export default function StudentDetail() {
                         ? "Para tirá-la de uso sem perder o histórico, inative a matrícula. O aluno deixa de ver os treinos dela até ser reativada."
                         : enrollmentAction.enrollment.status === "inactive"
                           ? "Ela já está inativa: o histórico fica guardado e o aluno não vê os treinos dela."
-                          : "Ela já está encerrada e fica só no histórico do aluno; não precisa ser excluída."}
+                          : ["awaiting_training", "awaiting_renewal"].includes(enrollmentAction.enrollment.status)
+                            ? "Ela continua em aberto (aguardando treino ou renovação) e guarda histórico, por isso não pode ser excluída nem inativada por aqui."
+                            : "Ela já está encerrada e fica só no histórico do aluno; não precisa ser excluída."}
                     </p>
                   </div>
                 ))}

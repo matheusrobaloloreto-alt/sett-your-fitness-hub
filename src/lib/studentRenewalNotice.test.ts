@@ -23,3 +23,11 @@ it("WhatsApp renewal filter follows the configured notice days", () => {
   expect(matchesWhatsAppStatusFilter(student, "renewal", { enrollmentEndDate: "2026-12-27", now })).toBe(false);
   expect(matchesWhatsAppStatusFilter(student, "renewal", { enrollmentEndDate: "2026-12-27", now, noticeDays: 14 })).toBe(true);
 });
+
+it("counts days from the business date (São Paulo), not UTC", () => {
+  const student = { status: "active", sales_stage: "active" };
+  // 23:30 em São Paulo no dia 15 já é dia 16 em UTC.
+  const lateEvening = new Date("2026-12-16T02:30:00Z");
+  expect(matchesWhatsAppStatusFilter(student, "renewal", { enrollmentEndDate: "2026-12-30", now: lateEvening, noticeDays: 14 })).toBe(false);
+  expect(matchesWhatsAppStatusFilter(student, "renewal", { enrollmentEndDate: "2026-12-29", now: lateEvening, noticeDays: 14 })).toBe(true);
+});
