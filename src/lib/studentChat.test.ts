@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const accessMocks = vi.hoisted(() => ({ invoke: vi.fn(), panel: vi.fn() }));
 vi.mock("@/integrations/supabase/client", () => ({ supabase: { functions: { invoke: accessMocks.invoke } } }));
 vi.mock("@/lib/whatsappChatPanel", async original => ({ ...await original<typeof import("@/lib/whatsappChatPanel")>(), requestWhatsAppChatPanel: accessMocks.panel }));
-import { generateStudentLoginAccess, isRenewalOverdue, preflightStudentLoginAccess, openStudentChat, renewalMessage, studentCanonicalContact, sameStudentContactRecipient, studentContactErrorMessage, normalizeStudentChatPhone } from "./studentChat";
+import { generateStudentLoginAccess, isRenewalOverdue, studentLoginEmailReason, preflightStudentLoginAccess, openStudentChat, renewalMessage, studentCanonicalContact, sameStudentContactRecipient, studentContactErrorMessage, normalizeStudentChatPhone } from "./studentChat";
 
 describe("renewal date boundary", () => {
   it.each([
@@ -47,6 +47,15 @@ describe('student login access proof', () => {
     accessMocks.invoke.mockResolvedValue({ data: { ...ready(), ...patch }, error: null });
     await expect(generateStudentLoginAccess(input)).rejects.toThrow();
     expect(accessMocks.invoke).toHaveBeenCalledTimes(1);
+  });
+  it('explains a missing e-mail instead of the generic recipient refusal', async () => {
+    accessMocks.invoke.mockResolvedValue({ data: null, error: { message: 'generic HTTP', context: { json: async () => ({ error: 'Não foi possível confirmar com segurança o destinatário.', code: 'student_login_contact_incomplete' }) } } });
+    await expect(generateStudentLoginAccess(input)).rejects.toThrow('não tem e-mail');
+    expect(accessMocks.invoke.mock.calls.map(([name]) => name)).toEqual(['whatsapp-manager']);
+  });
+  it('flags a student without e-mail before calling the server', () => {
+    expect(studentLoginEmailReason({ email: '  ' })).toMatch('não tem e-mail');
+    expect(studentLoginEmailReason({ email: 'aluno@example.invalid' })).toBe('');
   });
   it('read-only verification alone never generates credentials', async () => {
     accessMocks.invoke.mockResolvedValue({ data: ready(), error: null });

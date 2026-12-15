@@ -65,7 +65,7 @@ import { formatCPF, formatCEP, formatPhoneForCountry } from "@/lib/masks";
 import { lookupCep, lookupCepByAddress } from "@/lib/cep";
 import { isBrazilianCountry } from "@/lib/fiscalRegistration";
 import { readEdgeError } from "@/lib/edgeError";
-import { createPlansLink, openStudentChat, studentCanonicalContact, sameStudentContactRecipient, studentContactErrorMessage, preflightStudentLoginAccess, generateStudentLoginAccess, type GeneratedStudentLoginAccess } from "@/lib/studentChat";
+import { createPlansLink, openStudentChat, studentCanonicalContact, sameStudentContactRecipient, studentContactErrorMessage, preflightStudentLoginAccess, generateStudentLoginAccess, studentLoginEmailReason, type GeneratedStudentLoginAccess } from "@/lib/studentChat";
 import { filterMaterializedWorkouts } from "@/lib/workoutPresence";
 import { selectPrescriptionEnrollment, selectCurrentPlanCycleWindow, selectCyclesForProgramHistory, selectPreferredVisibleCycle, type PrescriptionEnrollment, type PrescriptionScheduleCycle } from "@/lib/prescriptionSchedule";
 import { isInfluencerPlan, planOperationalRequirements } from "@/lib/influencerPlan";
@@ -589,6 +589,8 @@ export default function StudentDetail() {
 
   const loginInput = () => {
     if (!student || student.id !== id || !effectiveCompanyId || !canManageStudent) throw new Error('Selecione um aluno da sua empresa com permissão de atendimento.');
+    const emailReason = studentLoginEmailReason(student);
+    if (emailReason) throw new Error(emailReason);
     const contact = studentCanonicalContact(student);
     if (!contact.ready) throw new Error(contact.reason);
     return { studentId: student.id, companyId: effectiveCompanyId, remoteJid: `${contact.whatsapp}@s.whatsapp.net` };
