@@ -28,13 +28,17 @@ begin
      or new.assigned_user_id is distinct from old.assigned_user_id then
     new.attendance_updated_at := now();
     new.attendance_updated_by := auth.uid();
+  elsif auth.uid() is not null then
+    -- Colunas de auditoria só mudam junto com status/responsável.
+    new.attendance_updated_at := old.attendance_updated_at;
+    new.attendance_updated_by := old.attendance_updated_by;
   end if;
   return new;
 end $$;
 
 drop trigger if exists whatsapp_chats_attendance_guard on public.whatsapp_chats;
 create trigger whatsapp_chats_attendance_guard
-  before update of attendance_status, assigned_user_id on public.whatsapp_chats
+  before update of attendance_status, assigned_user_id, attendance_updated_at, attendance_updated_by on public.whatsapp_chats
   for each row execute function public.whatsapp_chat_attendance_guard();
 
 -- Mensagem nova do contato reabre a conversa (não vale para histórico sincronizado
@@ -57,6 +61,14 @@ create trigger whatsapp_messages_reopen_attendance
   for each row
   when (new.source = 'incoming' and new.origin is distinct from 'provider_history_sync')
   execute function public.whatsapp_reopen_attendance_on_incoming();
+
+-- "on delete set null" de um usuário apagado: a referência pode virar nula,
+-- mas ninguém consegue apagar a autoria de um usuário que ainda existe.
+create or replace function public.whatsapp_attendance_ref_released(_old uuid, _new uuid)
+returns boolean language sql stable security definer set search_path = '' as $$
+  select _new is null and _old is not null
+     and not exists (select 1 from auth.users u where u.id = _old);
+$$;
 
 -- Guarda comum: company_id vem sempre da conversa.
 create or replace function public.whatsapp_attendance_row_company()
@@ -95,7 +107,8 @@ begin
   if auth.uid() is not null then
     if tg_op = 'INSERT' then
       new.author_id := auth.uid();
-    elsif new.author_id is distinct from old.author_id then
+    elsif new.author_id is distinct from old.author_id
+          and not public.whatsapp_attendance_ref_released(old.author_id, new.author_id) then
       raise exception 'whatsapp_note_author_immutable' using errcode = '22023';
     end if;
   end if;
@@ -160,7 +173,9 @@ begin
     raise exception 'whatsapp_assignee_not_staff' using errcode = '22023';
   end if;
   if tg_op = 'UPDATE' then
-    if new.created_by is distinct from old.created_by then
+    -- "on delete set null" ao apagar um usuário precisa continuar funcionando.
+    if new.created_by is distinct from old.created_by
+       and not public.whatsapp_attendance_ref_released(old.created_by, new.created_by) then
       raise exception 'whatsapp_reminder_creator_immutable' using errcode = '22023';
     end if;
     if new.done_at is not null and old.done_at is null then new.done_by := auth.uid(); end if;
@@ -216,6 +231,13 @@ begin
     new.updated_at := now();
     return new;
   end if;
+  -- Apagar o autor ("on delete set null") só zera referências; nada mais muda.
+  if tg_op = 'UPDATE' and row(new.content, new.send_at, new.status, new.attempts, new.claimed_at, new.sent_at, new.error_code)
+       is not distinct from row(old.content, old.send_at, old.status, old.attempts, old.claimed_at, old.sent_at, old.error_code)
+     and (new.created_by is not distinct from old.created_by or public.whatsapp_attendance_ref_released(old.created_by, new.created_by))
+     and (new.cancelled_by is not distinct from old.cancelled_by or public.whatsapp_attendance_ref_released(old.cancelled_by, new.cancelled_by)) then
+    return new;
+  end if;
   if tg_op = 'INSERT' then
     select remote_jid into jid from public.whatsapp_chats where id = new.chat_id;
     if jid is null or jid !~ '^[1-9][0-9]{7,14}@s\.whatsapp\.net$' then
@@ -237,7 +259,7 @@ begin
        or new.error_code is distinct from old.error_code then
       raise exception 'whatsapp_schedule_update_forbidden' using errcode = '22023';
     end if;
-    if new.status = 'cancelled' then new.cancelled_by := auth.uid(); end if;
+    if new.status = 'cancelled' then new.cancelled_by := auth.uid(); else new.cancelled_by := old.cancelled_by; end if;
   end if;
   if new.status = 'pending'
      and (new.send_at < now() - interval '1 minute' or new.send_at > now() + interval '90 days') then
@@ -280,7 +302,7 @@ begin
    where m.id in (
      select s.id from public.whatsapp_scheduled_messages s
       where (s.status = 'pending' and s.send_at <= now())
-         or (s.status = 'sending' and s.claimed_at < now() - interval '10 minutes')
+         or (s.status = 'sending' and s.claimed_at < now() - interval '15 minutes')
       order by s.send_at
       limit greatest(1, least(coalesce(_limit, 20), 50))
       for update skip locked)
@@ -290,6 +312,7 @@ end $$;
 revoke all on function public.claim_due_whatsapp_scheduled_messages(integer) from public, anon, authenticated;
 grant execute on function public.claim_due_whatsapp_scheduled_messages(integer) to service_role;
 revoke all on function public.whatsapp_chat_attendance_guard() from public, anon, authenticated;
+revoke all on function public.whatsapp_attendance_ref_released(uuid, uuid) from public, anon, authenticated;
 revoke all on function public.whatsapp_reopen_attendance_on_incoming() from public, anon, authenticated;
 revoke all on function public.whatsapp_attendance_row_company() from public, anon, authenticated;
 revoke all on function public.whatsapp_chat_notes_guard() from public, anon, authenticated;

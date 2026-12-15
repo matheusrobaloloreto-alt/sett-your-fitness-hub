@@ -108,7 +108,8 @@ export function ChatNotesButton({ chatId, userId, authorNames, canDeleteAny }: {
     const { data } = await supabase.from("whatsapp_chat_notes")
       .select("id, chat_id, author_id, body, created_at")
       .eq("chat_id", chatId).order("created_at", { ascending: false }).limit(100);
-    setNotes((data || []) as ChatNote[]);
+    // Resposta atrasada de outra conversa não sobrescreve esta.
+    setNotes(((data || []) as ChatNote[]).filter((note) => note.chat_id === chatId));
   }, [chatId]);
   useEffect(() => { setNotes([]); setDraft(""); void load(); }, [load]);
 
@@ -313,18 +314,24 @@ export function ScheduledMessagesStrip({ chatId, refreshKey }: { chatId: string;
       .or(`status.in.(pending,sending),and(status.eq.failed,send_at.gte.${since})`)
       .order("send_at", { ascending: true })
       .limit(20);
-    setItems((data || []) as ScheduledMessage[]);
+    setItems(((data || []) as ScheduledMessage[]).filter((item) => item.chat_id === chatId));
   }, [chatId]);
   useEffect(() => {
     setItems([]);
     void load();
-    const timer = window.setInterval(() => void load(), 60_000);
+    const timer = window.setInterval(() => void load(), 20_000);
     return () => window.clearInterval(timer);
   }, [load, refreshKey]);
 
   const cancel = async (item: ScheduledMessage) => {
-    const { error } = await supabase.from("whatsapp_scheduled_messages").update({ status: "cancelled" }).eq("id", item.id).eq("status", "pending");
-    if (error) { toast.error(attendanceDbError(error, "Não foi possível cancelar.")); void load(); return; }
+    const { data, error } = await supabase.from("whatsapp_scheduled_messages").update({ status: "cancelled" })
+      .eq("id", item.id).eq("status", "pending").select("id");
+    if (error || !data || data.length === 0) {
+      // Já foi reservada pelo envio (ou enviada): não dá mais para cancelar.
+      toast.error(error ? attendanceDbError(error, "Não foi possível cancelar.") : "Essa mensagem já está sendo enviada e não pode mais ser cancelada.");
+      void load();
+      return;
+    }
     setItems((current) => current.filter((row) => row.id !== item.id));
     toast.success("Agendamento cancelado.");
   };

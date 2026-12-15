@@ -3419,8 +3419,8 @@ export default function WhatsAppChat({
                     </div>
                   </div>
                   <div className="flex max-w-[48%] shrink-0 items-center justify-end gap-1 overflow-hidden min-[420px]:max-w-[56%] sm:max-w-none sm:flex-wrap sm:overflow-visible">
-                    <ChatNotesButton chatId={selectedChat.id} userId={user?.id} authorNames={senderNames} canDeleteAny={canFilterByTrainer} />
-                    <ChatReminderButton chatId={selectedChat.id} members={teamMembers} userId={user?.id} reminders={chatReminders} onChanged={() => void reloadReminders()} />
+                    <ChatNotesButton key={`notes-${selectedChat.id}`} chatId={selectedChat.id} userId={user?.id} authorNames={senderNames} canDeleteAny={canFilterByTrainer} />
+                    <ChatReminderButton key={`reminder-${selectedChat.id}`} chatId={selectedChat.id} members={teamMembers} userId={user?.id} reminders={chatReminders} onChanged={() => void reloadReminders()} />
                     <Button
                       variant="outline"
                       size="sm"
@@ -3866,7 +3866,7 @@ export default function WhatsAppChat({
                     className="hidden"
                     onChange={handleStickerUpload}
                   />
-                  {selectedChat && <ScheduledMessagesStrip chatId={selectedChat.id} refreshKey={scheduledRefreshKey} />}
+                  {selectedChat && <ScheduledMessagesStrip key={`scheduled-${selectedChat.id}`} chatId={selectedChat.id} refreshKey={scheduledRefreshKey} />}
                   {isRecording ? (
                     <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-destructive/30 bg-destructive/5 p-1.5">
                       <div className="flex min-w-0 flex-1 items-center gap-2 px-2">
@@ -3990,9 +3990,10 @@ export default function WhatsAppChat({
                       </div>
                       {!editingMessage && selectedChat && (
                         <ScheduleMessageButton
+                          key={`schedule-${selectedChat.id}`}
                           chat={selectedChat}
                           text={newMessage}
-                          disabled={sending || sendingAttachment || templateAttachments.length > 0 || Boolean(loginDraftRef.current) || Boolean(activeEventDraft)}
+                          disabled={sending || sendingAttachment || templateAttachments.length > 0 || Boolean(replyingTo) || Boolean(loginDraftRef.current) || Boolean(activeEventDraft)}
                           onScheduled={() => { setNewMessage(""); setScheduledRefreshKey((key) => key + 1); }}
                         />
                       )}

@@ -25,7 +25,7 @@ Deno.serve(async (request) => {
   const evoUrl = (Deno.env.get("EVOLUTION_API_URL") || "").replace(/\/$/, "");
   const evoKey = Deno.env.get("EVOLUTION_API_KEY") || "";
 
-  const claim = await admin.rpc("claim_due_whatsapp_scheduled_messages", { _limit: 20 });
+  const claim = await admin.rpc("claim_due_whatsapp_scheduled_messages", { _limit: 5 });
   if (claim.error) return json({ error: "Unable to claim scheduled messages" }, 500);
   const rows = (claim.data || []) as ScheduledRow[];
   const summary = { claimed: rows.length, sent: 0, failed: 0 };

@@ -11,6 +11,9 @@ export function useWhatsAppReminders(companyId: string | null | undefined, userI
   const openChatRef = useRef(onOpenChat);
   useEffect(() => { openChatRef.current = onOpenChat; }, [onOpenChat]);
 
+  const companyRef = useRef(companyId);
+  useEffect(() => { companyRef.current = companyId; }, [companyId]);
+
   const reload = useCallback(async () => {
     if (!companyId) {
       setReminders([]);
@@ -23,11 +26,13 @@ export function useWhatsAppReminders(companyId: string | null | undefined, userI
       .is("done_at", null)
       .order("remind_at", { ascending: true })
       .limit(500);
-    if (!error) setReminders((data || []) as ChatReminder[]);
+    // Resposta atrasada da empresa anterior (troca de empresa do master) é descartada.
+    if (!error && companyRef.current === companyId) setReminders((data || []) as ChatReminder[]);
   }, [companyId]);
 
   useEffect(() => {
     notifiedRef.current.clear();
+    setReminders([]);
     void reload();
   }, [reload]);
 
@@ -42,13 +47,22 @@ export function useWhatsAppReminders(companyId: string | null | undefined, userI
     };
   }, [reload]);
 
-  const mine = useMemo(() => dueReminders(reminders, now, userId), [reminders, now, userId]);
+  const mine = useMemo(() => (userId ? dueReminders(reminders, now, userId) : []), [reminders, now, userId]);
   const dueChatIds = useMemo(() => new Set(mine.map((reminder) => reminder.chat_id)), [mine]);
 
   useEffect(() => {
-    for (const reminder of mine) {
-      if (notifiedRef.current.has(reminder.id)) continue;
-      notifiedRef.current.add(reminder.id);
+    const fresh = mine.filter((reminder) => !notifiedRef.current.has(reminder.id));
+    if (fresh.length === 0) return;
+    fresh.forEach((reminder) => notifiedRef.current.add(reminder.id));
+    if (fresh.length > 2) {
+      // Vários de uma vez (ex.: ao abrir a tela): um aviso só.
+      toast(`${fresh.length} conversas para retornar`, {
+        description: "Use o filtro Atendimento → Retornos para agora.",
+        duration: 15_000,
+      });
+      return;
+    }
+    for (const reminder of fresh) {
       toast("Hora de retornar uma conversa", {
         description: reminder.note || "Você marcou um lembrete de retorno.",
         duration: 15_000,
