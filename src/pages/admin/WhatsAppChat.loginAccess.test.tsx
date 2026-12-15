@@ -134,6 +134,14 @@ it('consumes access proof on ACK so a later ordinary message does not inherit th
  expect(sends()[1].loginAccess).toBeUndefined();
 });
 
+it('keeps a protected access draft out of the quick messages panel', async () => {
+ render(<WhatsAppChat embedded navigationState={request} />);
+ await screen.findByDisplayValue('synthetic password draft');
+ const quick = screen.getByRole('button', { name: 'Mensagens rápidas' });
+ expect(quick).toBeDisabled();
+ fireEvent.click(quick);
+ expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+});
 
 it('hydrates a password-free navigation handle in the real chat and sends its signed proof', async () => {
  const navigation = transientLoginNavigation(request);

@@ -4007,9 +4007,16 @@ export default function WhatsAppChat({
 	                        onSelect={(emoji) => void handleQuickSticker(emoji)}
 	                        onUpload={() => stickerInputRef.current?.click()}
 	                      />
-	                      <Sheet open={quickMessagesOpen} onOpenChange={setQuickMessagesOpen}>
+	                      <Sheet
+	                        open={quickMessagesOpen}
+	                        onOpenChange={(open) => {
+	                          // Rascunho de acesso (com senha) nunca pode virar mensagem rápida.
+	                          if (open && loginDraftRef.current) { toast.error("Descarte o rascunho de acesso antes de usar mensagens rápidas."); return; }
+	                          setQuickMessagesOpen(open);
+	                        }}
+	                      >
 	                        <SheetTrigger asChild>
-	                          <Button variant="ghost" size="icon" className="h-10 w-10 shrink-0 sm:h-9 sm:w-9" title="Mensagens rápidas" aria-label="Mensagens rápidas" disabled={sending || sendingAttachment || Boolean(editingMessage)}>
+	                          <Button variant="ghost" size="icon" className="h-10 w-10 shrink-0 sm:h-9 sm:w-9" title="Mensagens rápidas" aria-label="Mensagens rápidas" disabled={sending || sendingAttachment || Boolean(editingMessage) || Boolean(loginDraftRef.current)}>
 	                            <Zap className="h-4 w-4" />
 	                          </Button>
 	                        </SheetTrigger>
@@ -4020,7 +4027,7 @@ export default function WhatsAppChat({
 	                          <div className="min-h-0 flex-1">
 	                            {quickMessagesOpen && (
 	                              <Suspense fallback={<div className="flex justify-center p-6"><Loader2 className="h-5 w-5 animate-spin" aria-label="Carregando mensagens rápidas" /></div>}>
-	                                <QuickMessagesManager embedded draftContent={newMessage} onUse={applyTemplate} onChanged={() => { void loadTemplates(); }} />
+	                                <QuickMessagesManager embedded draftContent={loginDraftRef.current ? "" : newMessage} onUse={applyTemplate} onChanged={() => { void loadTemplates(); }} />
 	                              </Suspense>
 	                            )}
 	                          </div>
