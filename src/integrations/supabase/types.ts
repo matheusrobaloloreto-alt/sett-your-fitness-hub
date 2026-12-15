@@ -8880,6 +8880,27 @@ export type Database = {
         }
         Relationships: []
       }
+      whatsapp_chat_pins: {
+        Row: {
+          chat_id: string
+          company_id: string
+          pinned_at: string
+          user_id: string
+        }
+        Insert: {
+          chat_id: string
+          company_id?: string
+          pinned_at?: string
+          user_id?: string
+        }
+        Update: {
+          chat_id?: string
+          company_id?: string
+          pinned_at?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       whatsapp_chat_reminders: {
         Row: {
           assigned_user_id: string | null

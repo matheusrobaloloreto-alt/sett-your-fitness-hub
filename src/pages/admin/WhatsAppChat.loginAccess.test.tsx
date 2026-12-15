@@ -54,7 +54,7 @@ it('clears password and proof after blocked/uncertain delivery and never retries
  fireEvent.keyDown(await screen.findByDisplayValue('synthetic password draft'), { key: 'Enter' });
  await waitFor(() => expect(api.error).toHaveBeenCalledWith('synthetic access stale'));
  expect(screen.queryByDisplayValue('synthetic password draft')).not.toBeInTheDocument();
- fireEvent.keyDown(screen.getByPlaceholderText('Digite / para templates...'), { key: 'Enter' });
+ fireEvent.keyDown(screen.getByPlaceholderText('Mensagem (/ para mensagens rápidas)'), { key: 'Enter' });
  expect(sends()).toHaveLength(1);
 });
 it('company switch clears protected draft without sending', async () => {
@@ -98,7 +98,7 @@ it('clears a protected draft on another student selection without sending it as 
  await screen.findByDisplayValue('synthetic password draft');
  fireEvent.click(screen.getByRole('button', { name: 'Abrir conversa com Synthetic B' }));
  await waitFor(() => expect(screen.queryByDisplayValue('synthetic password draft')).not.toBeInTheDocument());
- fireEvent.keyDown(screen.getByPlaceholderText('Digite / para templates...'), { key: 'Enter' });
+ fireEvent.keyDown(screen.getByPlaceholderText('Mensagem (/ para mensagens rápidas)'), { key: 'Enter' });
  expect(sends()).toEqual([]);
 });
 
@@ -126,7 +126,7 @@ it('consumes access proof on ACK so a later ordinary message does not inherit th
  render(<WhatsAppChat embedded navigationState={request} />);
  fireEvent.keyDown(await screen.findByDisplayValue('synthetic password draft'), { key: 'Enter' });
  await waitFor(() => expect(screen.queryByRole('button', { name: 'Descartar acesso' })).not.toBeInTheDocument());
- const composer = screen.getByPlaceholderText('Digite / para templates...');
+ const composer = screen.getByPlaceholderText('Mensagem (/ para mensagens rápidas)');
  fireEvent.change(composer, { target: { value: 'ordinary synthetic message' } });
  fireEvent.keyDown(composer, { key: 'Enter' });
  await waitFor(() => expect(sends()).toHaveLength(2));
@@ -134,6 +134,14 @@ it('consumes access proof on ACK so a later ordinary message does not inherit th
  expect(sends()[1].loginAccess).toBeUndefined();
 });
 
+it('keeps a protected access draft out of the quick messages panel', async () => {
+ render(<WhatsAppChat embedded navigationState={request} />);
+ await screen.findByDisplayValue('synthetic password draft');
+ const quick = screen.getByRole('button', { name: 'Mensagens rápidas' });
+ expect(quick).toBeDisabled();
+ fireEvent.click(quick);
+ expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+});
 
 it('hydrates a password-free navigation handle in the real chat and sends its signed proof', async () => {
  const navigation = transientLoginNavigation(request);

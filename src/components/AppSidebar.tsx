@@ -107,7 +107,7 @@ const financialItem = { title: "Financeiro", url: "/admin/financial", icon: Doll
 
 const whatsappSubItems = [
   { title: "Conversas", url: "/admin/whatsapp-chat", icon: WhatsAppIcon },
-  { title: "Templates", url: "/admin/whatsapp-templates", icon: FileText },
+  { title: "Mensagens rápidas", url: "/admin/whatsapp-templates", icon: FileText },
   { title: "Automação", url: "/admin/whatsapp-automation", icon: Zap },
 ];
 
@@ -125,13 +125,13 @@ const coordinatorAllItems = [
 
 const coordinatorWhatsappSubItems = [
   { title: "Conversas", url: "/coordinator/whatsapp-chat", icon: WhatsAppIcon },
-  { title: "Templates", url: "/coordinator/whatsapp-templates", icon: FileText },
+  { title: "Mensagens rápidas", url: "/coordinator/whatsapp-templates", icon: FileText },
   { title: "Automação", url: "/coordinator/whatsapp-automation", icon: Zap },
 ];
 
 const trainerWhatsappSubItems = [
   { title: "Conversas", url: "/trainer/whatsapp-chat", icon: WhatsAppIcon },
-  { title: "Templates", url: "/trainer/whatsapp-templates", icon: FileText },
+  { title: "Mensagens rápidas", url: "/trainer/whatsapp-templates", icon: FileText },
   { title: "Automação", url: "/trainer/whatsapp-automation", icon: Zap },
 ];
 
