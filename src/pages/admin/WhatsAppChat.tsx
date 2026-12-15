@@ -1,5 +1,5 @@
 import { useCompanyFeatures } from "@/hooks/useCompanyFeatures";
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -24,12 +24,14 @@ import {
   MessageCircle, ChevronDown, Tag, Trash2, Reply, Activity,
   ArrowLeft, Loader2, Maximize2, Minimize2,
   PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, RefreshCw,
-  ClipboardList, Smile, Sticker,
+  ClipboardList, Smile, Sticker, FileDown,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { format, differenceInDays, isSameDay, isToday, isYesterday } from "date-fns";
 import { ptBR } from "date-fns/locale";
 import { toast } from "sonner";
+import { WhatsAppMediaActions } from "@/components/WhatsAppMediaActions";
+import { buildConversationText, conversationFileName, mediaFileName, saveBlob, type ExportableMessage } from "@/lib/whatsappExport";
 import { useAuth } from "@/hooks/useAuth";
 import { useMaster } from "@/contexts/MasterContext";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -1311,13 +1313,37 @@ export default function WhatsAppChat({
   }, []);
   // Load contacts from Evolution API separately to avoid overwhelming edge function workers
   useEffect(() => { const t = setTimeout(() => loadContacts(), 2000); return () => clearTimeout(t); }, [loadContacts]);
+  // Só recarrega contexto de alunos/etiquetas quando muda QUEM está na lista. Antes, cada
+  // mensagem recebida (de qualquer aluno) refazia 5 consultas sobre todos os alunos.
+  const studentDataKey = useMemo(() => chats
+    .filter((chat) => chat.student_id)
+    .map((chat) => `${chat.id}:${chat.student_id}:${chat.student?.full_name ?? ""}`)
+    .sort()
+    .join("|"), [chats]);
+  const chatIdsKey = useMemo(() => chats.map((chat) => chat.id).sort().join("|"), [chats]);
   useEffect(() => {
-    void loadStudentData(chats);
-    void loadChatLabels(chats.map((chat) => chat.id));
-  }, [chats, loadStudentData, loadChatLabels]);
+    void loadStudentData(chatsRef.current);
+  }, [studentDataKey, loadStudentData]);
+  const labelsLoadedAtRef = useRef(0);
+  const refreshChatLabels = useCallback(() => {
+    labelsLoadedAtRef.current = Date.now();
+    void loadChatLabels(chatsRef.current.map((chat) => chat.id));
+  }, [loadChatLabels]);
+  useEffect(() => {
+    labelsLoadedAtRef.current = Date.now();
+    void loadChatLabels(chatIdsKey ? chatIdsKey.split("|") : []);
+  }, [chatIdsKey, loadChatLabels]);
+  // Etiquetas aplicadas por automações não mudam a lista de conversas: recarrega
+  // junto com a atualização da lista, no máximo a cada 20 s.
+  useEffect(() => {
+    if (Date.now() - labelsLoadedAtRef.current >= 20_000) refreshChatLabels();
+  }, [chats, refreshChatLabels]);
   useEffect(() => {
     const refreshWhenVisible = () => {
-      if (document.visibilityState === "visible") scheduleStudentDataRefresh();
+      if (document.visibilityState === "visible") {
+        scheduleStudentDataRefresh();
+        refreshChatLabels();
+      }
     };
     window.addEventListener("focus", refreshWhenVisible);
     document.addEventListener("visibilitychange", refreshWhenVisible);
@@ -1325,7 +1351,7 @@ export default function WhatsAppChat({
       window.removeEventListener("focus", refreshWhenVisible);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [scheduleStudentDataRefresh]);
+  }, [scheduleStudentDataRefresh, refreshChatLabels]);
   // Each request is consumed exactly once. The panel stays mounted between
   // openings, so a new requestId must replace both the selected chat and draft.
   useEffect(() => {
@@ -1509,12 +1535,45 @@ export default function WhatsAppChat({
         if (updatedMsg.chat_id === selectedChatIdRef.current) {
           setMessages((prev) => upsertWhatsAppMessage(prev, updatedMsg));
         }
-        scheduleChatsRefresh();
+        // Atualizações de status (enviada/entregue/lida) não mudam a lista de conversas;
+        // mudanças reais da conversa chegam pelo canal de whatsapp_chats abaixo.
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "whatsapp_chats", filter: `company_id=eq.${effectiveCompanyId}` }, () => { scheduleChatsRefresh(); })
       .subscribe();
     return () => { supabase.removeChannel(channel); };
   }, [effectiveCompanyId, scheduleChatsRefresh]);
+
+  const [exportingChat, setExportingChat] = useState(false);
+  // Exporta a conversa inteira (todas as páginas) em .txt, no formato da exportação do WhatsApp.
+  const exportConversation = async (chat: Chat) => {
+    if (exportingChat) return;
+    setExportingChat(true);
+    try {
+      const all: ExportableMessage[] = [];
+      for (let from = 0; ; from += 1000) {
+        let query = supabase
+          .from("whatsapp_messages")
+          .select("content, source, type, sender_id, timestamp, created_at, media_type")
+          .eq("chat_id", chat.id)
+          .order("timestamp", { ascending: true, nullsFirst: true })
+          .order("created_at", { ascending: true })
+          .range(from, from + 999);
+        if (effectiveCompanyId) query = query.eq("company_id", effectiveCompanyId);
+        const { data, error } = await query;
+        if (error) throw error;
+        all.push(...((data || []) as ExportableMessage[]));
+        if (!data || data.length < 1000) break;
+      }
+      const contactName = getContactName(chat);
+      const text = buildConversationText(all, { contactName, senderNames });
+      saveBlob(new Blob([text], { type: "text/plain;charset=utf-8" }), conversationFileName(contactName));
+      toast.success(`Conversa exportada (${all.length} mensagens).`);
+    } catch {
+      toast.error("Não foi possível exportar a conversa agora.");
+    } finally {
+      setExportingChat(false);
+    }
+  };
 
   const handleSend = async () => {
     if (feedbackQuoteLoading) return;
@@ -3307,6 +3366,18 @@ export default function WhatsAppChat({
                     <p className="truncate text-xs text-muted-foreground">{formatPhone(selectedChat.remote_jid) || selectedChat.remote_jid.replace(/@.*$/, "")}</p>
                   </div>
                   <div className="flex max-w-[48%] shrink-0 items-center justify-end gap-1 overflow-hidden min-[420px]:max-w-[56%] sm:max-w-none sm:flex-wrap sm:overflow-visible">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-9 w-9 shrink-0 rounded-full p-0 text-xs sm:h-8 sm:w-auto sm:gap-1.5 sm:px-3"
+                      aria-label="Exportar conversa"
+                      title="Exportar conversa (.txt)"
+                      disabled={exportingChat}
+                      onClick={() => void exportConversation(selectedChat)}
+                    >
+                      {exportingChat ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileDown className="h-3.5 w-3.5" />}
+                      <span className="hidden lg:inline">Exportar</span>
+                    </Button>
                     <Popover>
                       <PopoverTrigger asChild>
                         <Button
@@ -3625,6 +3696,13 @@ export default function WhatsAppChat({
                                 {failedMediaFetches[msg.id] ? "Mídia indisponível no provedor" : "Carregando mídia..."}
                               </div>
                             ) : null}
+                            {mediaSrc && isMedia && (
+                              <WhatsAppMediaActions
+                                src={mediaSrc}
+                                fileName={mediaFileName(msg, selectedChat ? getContactName(selectedChat) : null)}
+                                mime={msg.media_type}
+                              />
+                            )}
                             <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{msg.content}</p>
                             <p
                               data-testid={`whatsapp-message-meta-${msg.source === "outgoing" ? "outgoing" : "incoming"}`}
