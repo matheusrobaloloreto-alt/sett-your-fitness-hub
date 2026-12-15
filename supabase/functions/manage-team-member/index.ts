@@ -201,7 +201,7 @@ Deno.serve(async (req) => {
         });
       }
 
-      const validRoles = ["admin", "coordinator", "trainer"];
+      const validRoles = ["admin", "coordinator", "trainer", "secretary"];
       if (!validRoles.includes(role)) {
         return new Response(JSON.stringify({ error: "Invalid role" }), {
           status: 400,

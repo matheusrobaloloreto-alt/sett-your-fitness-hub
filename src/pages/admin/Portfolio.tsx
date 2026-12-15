@@ -596,7 +596,7 @@ export default function Portfolio() {
               )}
               {collaborators.map((c) => (
                 <SelectItem key={c.user_id} value={c.user_id}>
-                  {c.full_name} · {c.roles.map((r) => r === "trainer" ? "Treinador" : r === "coordinator" ? "Coordenador" : "Admin").join("/")}
+                  {c.full_name} · {c.roles.map((r) => r === "trainer" ? "Treinador" : r === "secretary" ? "Secretária" : r === "coordinator" ? "Coordenador" : "Admin").join("/")}
                 </SelectItem>
               ))}
             </SelectContent>

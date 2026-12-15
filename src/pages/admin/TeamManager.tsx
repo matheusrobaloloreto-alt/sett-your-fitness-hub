@@ -72,7 +72,7 @@ interface ManualPerformanceSession {
   monthKey: string;
 }
 
-const ALL_ROLES = ["admin", "coordinator", "trainer"] as const;
+const ALL_ROLES = ["admin", "coordinator", "trainer", "secretary"] as const;
 type Role = typeof ALL_ROLES[number];
 
 const PERMISSION_MODULES: { key: PermissionModule; label: string }[] = [
@@ -92,6 +92,7 @@ const PERMISSION_MODULES: { key: PermissionModule; label: string }[] = [
 const PERMISSION_ROLES = [
   { key: "coordinator", label: "Coordenador" },
   { key: "trainer", label: "Treinador" },
+  { key: "secretary", label: "Secretária" },
 ];
 
 export default function TeamManager() {
@@ -914,6 +915,7 @@ export default function TeamManager() {
     admin: "bg-primary/20 text-primary",
     coordinator: "bg-warning/20 text-warning",
     trainer: "bg-success/20 text-success",
+    secretary: "bg-primary/15 text-primary",
     master: "bg-accent/20 text-accent-foreground",
   };
 
@@ -921,6 +923,7 @@ export default function TeamManager() {
     admin: "Admin",
     coordinator: "Coordenador",
     trainer: "Treinador",
+    secretary: "Secretária",
     master: "Master",
   };
 
@@ -985,6 +988,7 @@ export default function TeamManager() {
                             <SelectItem value="admin">Admin</SelectItem>
                             <SelectItem value="coordinator">Coordenador</SelectItem>
                             <SelectItem value="trainer">Treinador</SelectItem>
+                            <SelectItem value="secretary">Secretária</SelectItem>
                           </SelectContent>
                         </Select>
                       </div>
@@ -1031,6 +1035,7 @@ export default function TeamManager() {
                             <SelectItem value="admin">Admin</SelectItem>
                             <SelectItem value="coordinator">Coordenador</SelectItem>
                             <SelectItem value="trainer">Treinador</SelectItem>
+                            <SelectItem value="secretary">Secretária</SelectItem>
                           </SelectContent>
                         </Select>
                       </div>

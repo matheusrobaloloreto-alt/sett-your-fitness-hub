@@ -100,7 +100,7 @@ export async function handleStudentLoginCredentials(req: Request) {
     const roles = (callerRoles || []).map((r: any) => r.role);
     if (
       !roles.some((r: string) =>
-        ["admin", "master", "coordinator", "trainer"].includes(r)
+        ["admin", "master", "coordinator", "trainer", "secretary"].includes(r)
       )
     ) {
       return json(403, { error: "Forbidden" });

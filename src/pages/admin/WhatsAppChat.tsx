@@ -1240,7 +1240,7 @@ export default function WhatsAppChat({
       return;
     }
     const [{ data: roles }, { data: profiles }] = await Promise.all([
-      supabase.from("user_roles").select("user_id, role").in("user_id", ids).in("role", ["admin", "coordinator", "trainer"]),
+      supabase.from("user_roles").select("user_id, role").in("user_id", ids).in("role", ["admin", "coordinator", "trainer", "secretary"]),
       supabase.from("profiles").select("user_id, full_name").in("user_id", ids),
     ]);
     const allowed = new Set((roles || []).map((row) => row.user_id));

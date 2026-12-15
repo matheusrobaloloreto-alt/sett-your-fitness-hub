@@ -43,13 +43,14 @@ export function AppLayout() {
 
 function AppLayoutContent() {
   const location = useLocation();
-  const { role, companyId, user } = useAuth();
+  const { role, actualRole, companyId, user } = useAuth();
   const { viewingCompany, isViewingCompany } = useMaster();
   // Empresa em foco: master vendo uma empresa → a dela; senão a do usuário.
   const effectiveCompanyId =
     role === "master" ? (isViewingCompany ? viewingCompany?.id ?? null : null) : companyId;
   // Registro de presença de colaboradores (coordinator/trainer): entrada, heartbeat e saída.
-  useStaffPresence(role, effectiveCompanyId ?? null);
+  // Presença grava o papel real (a política exige has_role(auth.uid(), role)).
+  useStaffPresence(actualRole ?? role, effectiveCompanyId ?? null);
   const noPadding =
     location.pathname.includes("/whatsapp-chat") ||
     location.pathname.includes("/whatsapp-automation");

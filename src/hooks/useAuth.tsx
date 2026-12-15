@@ -2,12 +2,13 @@ import { useState, useEffect, createContext, useContext, useRef } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import type { User, Session } from "@supabase/supabase-js";
 
-type AppRole = "admin" | "coordinator" | "trainer" | "master" | "student" | null;
-const ROLE_PRIORITY: Exclude<AppRole, null>[] = ["master", "admin", "coordinator", "trainer", "student"];
+import { operationalRole, type AppRole, type StaffRole } from "@/lib/staffRole";
 
-function resolvePrimaryRole(roles: unknown[]): AppRole {
-  const roleSet = new Set(roles.filter((value): value is Exclude<AppRole, null> => (
-    typeof value === "string" && ROLE_PRIORITY.includes(value as Exclude<AppRole, null>)
+const ROLE_PRIORITY: StaffRole[] = ["master", "admin", "coordinator", "trainer", "secretary", "student"];
+
+function resolvePrimaryRole(roles: unknown[]): StaffRole | null {
+  const roleSet = new Set(roles.filter((value): value is StaffRole => (
+    typeof value === "string" && ROLE_PRIORITY.includes(value as StaffRole)
   )));
 
   return ROLE_PRIORITY.find((candidate) => roleSet.has(candidate)) ?? null;
@@ -17,6 +18,8 @@ interface AuthContextType {
   user: User | null;
   session: Session | null;
   role: AppRole;
+  /** Papel real; difere de `role` só para a secretária (role = "trainer"). */
+  actualRole?: StaffRole | null;
   companyId: string | null;
   loading: boolean;
   accessLookupFailed?: boolean;
@@ -40,7 +43,8 @@ const AuthContext = createContext<AuthContextType>({
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
-  const [role, setRole] = useState<AppRole>(null);
+  const [actualRole, setActualRole] = useState<StaffRole | null>(null);
+  const role = operationalRole(actualRole);
   const [companyId, setCompanyId] = useState<string | null>(null);
   const [accessLookupFailed, setAccessLookupFailed] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -67,7 +71,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         ]);
 
         let lookupFailed = false;
-        let resolvedRole = (roleRes.data as AppRole) || null;
+        let resolvedRole = (roleRes.data as StaffRole) || null;
 
         if (roleRes.error || !resolvedRole) {
           if (roleRes.error) {
@@ -93,14 +97,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (activeUserId.current !== userId) return;
-        setRole(resolvedRole);
+        setActualRole(resolvedRole);
         setCompanyId(companyRes.data?.[0]?.company_id || null);
         setAccessLookupFailed(lookupFailed);
         if (!lookupFailed) roleFetchedFor.current = userId;
       } catch (err) {
         console.error("Failed to fetch role/company:", err);
         if (activeUserId.current !== userId) return;
-        setRole(null);
+        setActualRole(null);
         setCompanyId(null);
         setAccessLookupFailed(true);
       }
@@ -126,7 +130,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         activeUserId.current = nextUserId;
         if (nextUserId && roleFetchedFor.current !== nextUserId) {
           setAccessLookupFailed(false);
-          setRole(null);
+          setActualRole(null);
           setCompanyId(null);
           setLoading(true);
           roleFetchedFor.current = null;
@@ -136,7 +140,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (session?.user) {
           setTimeout(() => fetchRoleAndCompany(session.user.id), 0);
         } else {
-          setRole(null);
+          setActualRole(null);
           setCompanyId(null);
           roleFetchedFor.current = null;
           setLoading(false);
@@ -168,7 +172,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await supabase.auth.signOut();
     setUser(null);
     setSession(null);
-    setRole(null);
+    setActualRole(null);
     setCompanyId(null);
     roleFetchedFor.current = null;
     roleFetchInFlight.current = null;
@@ -181,7 +185,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, session, role, companyId, loading, accessLookupFailed, retryAccessLookup, signOut, passwordRecovery, completePasswordRecovery: () => setPasswordRecovery(false) }}>
+    <AuthContext.Provider value={{ user, session, role, actualRole, companyId, loading, accessLookupFailed, retryAccessLookup, signOut, passwordRecovery, completePasswordRecovery: () => setPasswordRecovery(false) }}>
       {children}
     </AuthContext.Provider>
   );
