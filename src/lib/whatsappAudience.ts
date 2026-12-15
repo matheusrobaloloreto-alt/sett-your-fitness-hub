@@ -25,26 +25,29 @@ export function daysUntilDate(endDate: string | null | undefined, now = new Date
   return Math.ceil((parsed.getTime() - dateOnly(now).getTime()) / DAY_MS);
 }
 
+export const DEFAULT_RENEWAL_NOTICE_DAYS = 7;
+
 export function isRenewalDue(
   student: WhatsAppAudienceStudent,
   enrollmentEndDate?: string | null,
   now = new Date(),
+  noticeDays = DEFAULT_RENEWAL_NOTICE_DAYS,
 ) {
   if (student.status === "awaiting_renewal") return true;
   const remaining = daysUntilDate(enrollmentEndDate, now);
-  return remaining !== null && remaining <= 7;
+  return remaining !== null && remaining <= noticeDays;
 }
 
 export function matchesWhatsAppStatusFilter(
   student: WhatsAppAudienceStudent | null | undefined,
   filter: WhatsAppStatusFilter,
-  options: { enrollmentEndDate?: string | null; now?: Date } = {},
+  options: { enrollmentEndDate?: string | null; now?: Date; noticeDays?: number } = {},
 ) {
   if (filter === "all") return true;
   if (!student) return false;
 
   const stage = normalizeSalesStage(student);
-  const renewal = isRenewalDue(student, options.enrollmentEndDate, options.now);
+  const renewal = isRenewalDue(student, options.enrollmentEndDate, options.now, options.noticeDays);
 
   if (filter === "renewal") return renewal;
   if (filter === "active") return stage === "active" && student.status === "active" && !renewal;

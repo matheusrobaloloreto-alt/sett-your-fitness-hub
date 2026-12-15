@@ -68,6 +68,7 @@ import { readEdgeError } from "@/lib/edgeError";
 import { createPlansLink, openStudentChat, studentCanonicalContact, sameStudentContactRecipient, studentContactErrorMessage, preflightStudentLoginAccess, generateStudentLoginAccess, type GeneratedStudentLoginAccess } from "@/lib/studentChat";
 import { filterMaterializedWorkouts } from "@/lib/workoutPresence";
 import { selectPrescriptionEnrollment, selectCurrentPlanCycleWindow, selectCyclesForProgramHistory, selectPreferredVisibleCycle, type PrescriptionEnrollment, type PrescriptionScheduleCycle } from "@/lib/prescriptionSchedule";
+import { enrollmentDeletionBlockers } from "@/lib/enrollmentDeletion";
 import { isInfluencerPlan, planOperationalRequirements } from "@/lib/influencerPlan";
 import { archiveWorkoutForStudent, buildWorkoutArchiveSuccessMessage, buildWorkoutRestoreSuccessMessage, restoreWorkoutForStudent } from "@/lib/workoutArchive";
 import {
@@ -1491,6 +1492,9 @@ export default function StudentDetail() {
 
   const canManageEnrollment = (enrollment: Enrollment) =>
     canManageStudent && enrollments.some((row) => row.id === enrollment.id);
+  const enrollmentDeleteBlockers = enrollmentAction?.type === "delete"
+    ? enrollmentDeletionBlockers(enrollmentAction.enrollment, rawCycles)
+    : [];
 
   const inactiveCurrentPrescription = enrollments.find((enrollment) =>
     enrollment.status === "inactive"
@@ -3004,24 +3008,42 @@ export default function StudentDetail() {
                 {enrollmentAction.type === "deactivate" && (
                   <p>O aluno deixará de visualizar os treinos desta matrícula até que ela seja reativada.</p>
                 )}
-                {enrollmentAction.type === "delete" && (
-                  <p>Somente matrículas sem ciclos, pagamento ou qualquer histórico vinculado podem ser excluídas. Caso haja histórico, inative a matrícula para preservá-lo.</p>
-                )}
+                {enrollmentAction.type === "delete" && (enrollmentDeleteBlockers.length === 0 ? (
+                  <p>A matrícula será apagada. Isso não pode ser desfeito.</p>
+                ) : (
+                  <div className="space-y-2">
+                    <p>Esta matrícula não pode ser excluída porque tem histórico:</p>
+                    <ul className="list-disc space-y-0.5 pl-5">
+                      {enrollmentDeleteBlockers.map((blocker) => <li key={blocker}>{blocker}</li>)}
+                    </ul>
+                    <p className="text-muted-foreground">
+                      {enrollmentAction.enrollment.status === "active"
+                        ? "Para tirá-la de uso sem perder o histórico, inative a matrícula. O aluno deixa de ver os treinos dela até ser reativada."
+                        : enrollmentAction.enrollment.status === "inactive"
+                          ? "Ela já está inativa: o histórico fica guardado e o aluno não vê os treinos dela."
+                          : "Ela já está encerrada e fica só no histórico do aluno; não precisa ser excluída."}
+                    </p>
+                  </div>
+                ))}
               </div>
             )}
             <DialogFooter>
               <Button variant="outline" disabled={enrollmentActionSaving} onClick={() => setEnrollmentAction(null)}>Cancelar</Button>
-              <Button
-                variant={enrollmentAction?.type === "delete" ? "destructive" : "default"}
-                disabled={enrollmentActionSaving || (enrollmentAction?.type === "delete" && (
-                  enrollmentAction.enrollment.payment_status === "paid"
-                  || Boolean(enrollmentAction.enrollment.payment_date)
-                  || rawCycles.some((cycle) => cycle.enrollment_id === enrollmentAction.enrollment.id)
-                ))}
-                onClick={confirmEnrollmentAction}
-              >
-                {enrollmentActionSaving ? "Confirmando..." : enrollmentAction?.type === "delete" ? "Excluir matrícula" : enrollmentAction?.type === "activate" ? "Ativar matrícula" : "Inativar matrícula"}
-              </Button>
+              {enrollmentAction?.type === "delete" && enrollmentDeleteBlockers.length > 0 ? (
+                enrollmentAction.enrollment.status === "active" && canManageEnrollment(enrollmentAction.enrollment) && (
+                  <Button onClick={() => setEnrollmentAction({ enrollment: enrollmentAction.enrollment, type: "deactivate" })}>
+                    Inativar matrícula
+                  </Button>
+                )
+              ) : (
+                <Button
+                  variant={enrollmentAction?.type === "delete" ? "destructive" : "default"}
+                  disabled={enrollmentActionSaving}
+                  onClick={confirmEnrollmentAction}
+                >
+                  {enrollmentActionSaving ? "Confirmando..." : enrollmentAction?.type === "delete" ? "Excluir matrícula" : enrollmentAction?.type === "activate" ? "Ativar matrícula" : "Inativar matrícula"}
+                </Button>
+              )}
             </DialogFooter>
           </DialogContent>
         </Dialog>

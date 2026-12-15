@@ -50,7 +50,7 @@ export async function readCurrentStudentContracts(companyId: string, studentIds:
         unverified = true;
         return [];
       }
-      return [{ priority, hasEnd, start, row, planId, planName: plan?.name || null }];
+      return [{ priority, hasEnd, start, end, row, planId, planName: plan?.name || null }];
     });
     // Prioritize a proven active contract, then explicit dates within the same status.
     const current = covered.sort((a, b) => a.priority - b.priority
@@ -58,7 +58,11 @@ export async function readCurrentStudentContracts(companyId: string, studentIds:
       || b.start - a.start
       || (b.row.created_at ?? "").localeCompare(a.row.created_at ?? "")
       || b.row.id.localeCompare(a.row.id))[0];
-    if (current) contracts.set(studentId, { planId: current.planId, planName: current.planName });
+    if (current) contracts.set(studentId, {
+      planId: current.planId,
+      planName: current.planName,
+      endDate: new Date(current.end).toISOString().slice(0, 10),
+    });
     else if (unverified) contracts.set(studentId, { planId: null, planName: null, termUnverified: true });
   }
   return contracts;

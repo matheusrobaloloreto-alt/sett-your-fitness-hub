@@ -44,6 +44,7 @@ import { filterMaterializedWorkouts } from "@/lib/workoutPresence";
 import { listStudentFiles } from "@/lib/studentFiles";
 import { type FunnelStageStudent } from "@/lib/salesFunnelView";
 import { businessDateYmd } from "@/lib/businessDate";
+import { useRenewalNoticeDays } from "@/hooks/useRenewalNoticeDays";
 import { loadStudentPreRegistration, updateStudentPreRegistration } from "@/lib/preRegistrationData";
 import type { PreRegistrationData } from "@/lib/preRegistration";
 import {
@@ -582,6 +583,7 @@ export default function WhatsAppChat({
   const [chatLabels, setChatLabels] = useState<Record<string, string[]>>({});
   const [scopeFilter, setScopeFilter] = useState<ChatScopeFilter>("all");
   const [statusFilter, setStatusFilter] = useState<ChatStatusFilter>("all");
+  const renewalNoticeDays = useRenewalNoticeDays(effectiveCompanyId);
   // Conversas fixadas por mim (chat_id -> quando fixei).
   const [pinnedAt, setPinnedAt] = useState<Record<string, string>>({});
   const [attendanceFilter, setAttendanceFilter] = useState<AttendanceFilter>("all");
@@ -2553,6 +2555,7 @@ export default function WhatsAppChat({
     if (statusFilter !== "all") {
       if (!matchesWhatsAppStatusFilter(c.student as FunnelStageStudent | null, statusFilter, {
         enrollmentEndDate: studentContexts[c.id]?.enrollmentEndDate,
+        noticeDays: renewalNoticeDays,
       })) return false;
     }
     return true;
