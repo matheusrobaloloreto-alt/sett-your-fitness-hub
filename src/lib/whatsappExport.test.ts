@@ -28,3 +28,24 @@ describe("exportação de conversas", () => {
     expect(conversationFileName("Beatriz Dutra")).toMatch(/^conversa-beatriz-dutra-\d{4}-\d{2}-\d{2}\.txt$/);
   });
 });
+
+describe("compartilhar mídia", () => {
+  it("pede um segundo toque quando o navegador recusa por falta de gesto", async () => {
+    const { shareFile } = await import("./whatsappExport");
+    const file = new File(["x"], "audio.ogg", { type: "audio/ogg" });
+    const original = { share: navigator.share, canShare: navigator.canShare };
+    Object.assign(navigator, {
+      canShare: () => true,
+      share: () => Promise.reject(new DOMException("no gesture", "NotAllowedError")),
+    });
+    try {
+      expect(await shareFile(file)).toBe("needs_tap");
+      Object.assign(navigator, { share: () => Promise.reject(new DOMException("closed", "AbortError")) });
+      expect(await shareFile(file)).toBe("cancelled");
+      Object.assign(navigator, { share: () => Promise.resolve() });
+      expect(await shareFile(file)).toBe("shared");
+    } finally {
+      Object.assign(navigator, original);
+    }
+  });
+});

@@ -1324,12 +1324,26 @@ export default function WhatsAppChat({
   useEffect(() => {
     void loadStudentData(chatsRef.current);
   }, [studentDataKey, loadStudentData]);
+  const labelsLoadedAtRef = useRef(0);
+  const refreshChatLabels = useCallback(() => {
+    labelsLoadedAtRef.current = Date.now();
+    void loadChatLabels(chatsRef.current.map((chat) => chat.id));
+  }, [loadChatLabels]);
   useEffect(() => {
+    labelsLoadedAtRef.current = Date.now();
     void loadChatLabels(chatIdsKey ? chatIdsKey.split("|") : []);
   }, [chatIdsKey, loadChatLabels]);
+  // Etiquetas aplicadas por automações não mudam a lista de conversas: recarrega
+  // junto com a atualização da lista, no máximo a cada 20 s.
+  useEffect(() => {
+    if (Date.now() - labelsLoadedAtRef.current >= 20_000) refreshChatLabels();
+  }, [chats, refreshChatLabels]);
   useEffect(() => {
     const refreshWhenVisible = () => {
-      if (document.visibilityState === "visible") scheduleStudentDataRefresh();
+      if (document.visibilityState === "visible") {
+        scheduleStudentDataRefresh();
+        refreshChatLabels();
+      }
     };
     window.addEventListener("focus", refreshWhenVisible);
     document.addEventListener("visibilitychange", refreshWhenVisible);
@@ -1337,7 +1351,7 @@ export default function WhatsAppChat({
       window.removeEventListener("focus", refreshWhenVisible);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [scheduleStudentDataRefresh]);
+  }, [scheduleStudentDataRefresh, refreshChatLabels]);
   // Each request is consumed exactly once. The panel stays mounted between
   // openings, so a new requestId must replace both the selected chat and draft.
   useEffect(() => {
