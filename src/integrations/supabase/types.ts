@@ -8850,6 +8850,126 @@ export type Database = {
           },
         ]
       }
+      whatsapp_chat_notes: {
+        Row: {
+          author_id: string | null
+          body: string
+          chat_id: string
+          company_id: string
+          created_at: string
+          id: string
+          updated_at: string
+        }
+        Insert: {
+          author_id?: string | null
+          body: string
+          chat_id: string
+          company_id?: string
+          created_at?: string
+          id?: string
+          updated_at?: string
+        }
+        Update: {
+          author_id?: string | null
+          body?: string
+          chat_id?: string
+          company_id?: string
+          created_at?: string
+          id?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
+      whatsapp_chat_reminders: {
+        Row: {
+          assigned_user_id: string | null
+          chat_id: string
+          company_id: string
+          created_at: string
+          created_by: string | null
+          done_at: string | null
+          done_by: string | null
+          id: string
+          note: string | null
+          remind_at: string
+        }
+        Insert: {
+          assigned_user_id?: string | null
+          chat_id: string
+          company_id?: string
+          created_at?: string
+          created_by?: string | null
+          done_at?: string | null
+          done_by?: string | null
+          id?: string
+          note?: string | null
+          remind_at: string
+        }
+        Update: {
+          assigned_user_id?: string | null
+          chat_id?: string
+          company_id?: string
+          created_at?: string
+          created_by?: string | null
+          done_at?: string | null
+          done_by?: string | null
+          id?: string
+          note?: string | null
+          remind_at?: string
+        }
+        Relationships: []
+      }
+      whatsapp_scheduled_messages: {
+        Row: {
+          attempts: number
+          cancelled_by: string | null
+          chat_id: string
+          claimed_at: string | null
+          company_id: string
+          content: string
+          created_at: string
+          created_by: string | null
+          error_code: string | null
+          id: string
+          send_at: string
+          sent_at: string | null
+          status: string
+          updated_at: string
+        }
+        Insert: {
+          attempts?: number
+          cancelled_by?: string | null
+          chat_id: string
+          claimed_at?: string | null
+          company_id?: string
+          content: string
+          created_at?: string
+          created_by?: string | null
+          error_code?: string | null
+          id?: string
+          send_at: string
+          sent_at?: string | null
+          status?: string
+          updated_at?: string
+        }
+        Update: {
+          attempts?: number
+          cancelled_by?: string | null
+          chat_id?: string
+          claimed_at?: string | null
+          company_id?: string
+          content?: string
+          created_at?: string
+          created_by?: string | null
+          error_code?: string | null
+          id?: string
+          send_at?: string
+          sent_at?: string | null
+          status?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
       whatsapp_chat_labels: {
         Row: {
           chat_id: string
@@ -8885,6 +9005,10 @@ export type Database = {
       }
       whatsapp_chats: {
         Row: {
+          assigned_user_id: string | null
+          attendance_status: string
+          attendance_updated_at: string | null
+          attendance_updated_by: string | null
           cadence_muted: boolean
           category: string | null
           company_id: string
@@ -8904,6 +9028,10 @@ export type Database = {
           updated_at: string
         }
         Insert: {
+          assigned_user_id?: string | null
+          attendance_status?: string
+          attendance_updated_at?: string | null
+          attendance_updated_by?: string | null
           cadence_muted?: boolean
           category?: string | null
           company_id: string
@@ -8923,6 +9051,10 @@ export type Database = {
           updated_at?: string
         }
         Update: {
+          assigned_user_id?: string | null
+          attendance_status?: string
+          attendance_updated_at?: string | null
+          attendance_updated_by?: string | null
           cadence_muted?: boolean
           category?: string | null
           company_id?: string
