@@ -93,7 +93,9 @@ describe("public credit-card checkout contract", () => {
     expect(registrationSource).toContain("billingPayloadForRegistration");
     expect(registrationSource).toContain("const paymentLink = await createPaymentLink");
     expect(registrationSource).not.toContain("manualPaymentRequired: true");
-    expect(uiSource).toContain('disabled={loading || billingCountryCode !== "BR"}');
+    // Pix/cartão só liberam com pagador brasileiro E dados de cobrança completos no cadastro.
+    expect(uiSource).toContain('const canChargeInBrazil = billingCountryCode === "BR" && billingProfileComplete;');
+    expect(uiSource).toContain("disabled={loading || !canChargeInBrazil}");
   });
 
   it("enforces the typed company installment policy from the authoritative plan duration", () => {

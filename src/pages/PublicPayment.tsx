@@ -12,6 +12,7 @@ import { DEFAULT_COMPANY_PRODUCT_SETTINGS } from "@/lib/companyProductSettings";
 import { safePublicUrl } from "@/lib/platformSettingsClient";
 import { applyTheme } from "@/contexts/ThemeContext";
 import { formatCPF, formatCEP, formatPhone } from "@/lib/masks";
+import { isStoredBrazilianBillingProfileComplete } from "@/lib/publicBillingProfile";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
@@ -83,6 +84,9 @@ export default function PublicPayment() {
   const [loading, setLoading] = useState(false);
   const [isRenewal, setIsRenewal] = useState(false);
   const [billingCountryCode, setBillingCountryCode] = useState("");
+  // O servidor gera a cobrança com os dados de cobrança guardados no cadastro (CPF, CEP, rua,
+  // número e bairro). Se faltar algum, o pagador confirma aqui antes de Pix/cartão.
+  const [billingProfileComplete, setBillingProfileComplete] = useState(false);
 
   // Plans
   const [availablePlans, setAvailablePlans] = useState<PlanOption[]>([]);
@@ -169,6 +173,7 @@ export default function PublicPayment() {
       setPublicLinks({ terms_url: safePublicUrl(data.publicBrand?.terms_url) || "", privacy_url: safePublicUrl(data.publicBrand?.privacy_url) || "" });
       setStudent(s);
       setBillingCountryCode(String(s.billing_country_code || s.country_code || "").toUpperCase());
+      setBillingProfileComplete(isStoredBrazilianBillingProfileComplete(s));
       const isBrazilianBilling = String(s.billing_country_code || s.country_code || "").toUpperCase() === "BR";
       setCardForm(prev => ({
         ...prev,
@@ -238,6 +243,8 @@ export default function PublicPayment() {
     }
   };
 
+  const canChargeInBrazil = billingCountryCode === "BR" && billingProfileComplete;
+
   const maxInstallments = maxInstallmentsForPlanDuration(planDurationWeeks, business);
   useEffect(() => { setInstallments(1); }, [maxInstallments, selectedPlanOptionId]);
 
@@ -291,7 +298,8 @@ export default function PublicPayment() {
         throw new Error(data?.error || error?.message || "Não foi possível validar os dados de cobrança.");
       }
       setBillingCountryCode("BR");
-      toast({ title: "Dados brasileiros confirmados", description: "Pix e cartão foram liberados. Seu WhatsApp internacional não foi alterado." });
+      setBillingProfileComplete(true);
+      toast({ title: "Dados de cobrança confirmados", description: "Pix e cartão foram liberados. Seu WhatsApp internacional não foi alterado." });
     } catch (error) {
       toast({
         title: "Não foi possível liberar o pagamento",
@@ -622,14 +630,16 @@ export default function PublicPayment() {
         {/* Step 2: Choose payment method */}
         {step === "choose" && (
           <div className="space-y-4">
-          {billingCountryCode !== "BR" && (
+          {!canChargeInBrazil && (
             <Card className="bg-card border-border">
               <CardHeader>
                 <CardTitle className="text-primary text-xl text-center">DADOS DE COBRANÇA NO BRASIL</CardTitle>
               </CardHeader>
               <CardContent className="space-y-3">
                 <p className="text-sm text-muted-foreground font-sans">
-                  Seu WhatsApp pode continuar internacional. Se o titular possui CPF/CNPJ e endereço de cobrança no Brasil, confirme-os abaixo para liberar Pix e cartão nacionais.
+                  {billingCountryCode === "BR"
+                    ? "Para gerar a cobrança, confirme os dados de quem vai pagar: CPF, CEP, rua, número e bairro. Depois disso, Pix e cartão são liberados."
+                    : "Seu WhatsApp pode continuar internacional. Se o titular possui CPF/CNPJ e endereço de cobrança no Brasil, confirme-os abaixo para liberar Pix e cartão nacionais."}
                 </p>
                 <Input value={cardForm.holderName} onChange={e => setCardForm(f => ({ ...f, holderName: e.target.value }))} placeholder="Nome do pagador" />
                 <Input value={cardForm.email} onChange={e => setCardForm(f => ({ ...f, email: e.target.value }))} placeholder="E-mail do titular" />
@@ -667,7 +677,7 @@ export default function PublicPayment() {
               <Button
                 className="w-full h-14 text-lg gap-3"
                 onClick={handlePix}
-                disabled={loading || billingCountryCode !== "BR"}
+                disabled={loading || !canChargeInBrazil}
               >
                 {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <QrCode className="h-5 w-5" />}
                 Pagar com Pix via Asaas
@@ -676,7 +686,7 @@ export default function PublicPayment() {
                 variant="outline"
                 className="w-full h-14 text-lg gap-3"
                 onClick={() => setStep("card")}
-                disabled={loading || billingCountryCode !== "BR"}
+                disabled={loading || !canChargeInBrazil}
               >
                 <CreditCard className="h-5 w-5" />
                 Pagar com Cartão

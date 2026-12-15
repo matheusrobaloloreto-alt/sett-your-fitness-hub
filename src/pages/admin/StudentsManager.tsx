@@ -1,6 +1,8 @@
 import { readPages } from "@/lib/pagedRead";
 import { readCurrentStudentContracts } from "@/lib/studentRosterReads";
-import { PORTFOLIO_TRAINER_COLUMN, PORTFOLIO_TRAINER_LABEL, STUDENT_RECORD_STATUS_FILTERS, countStudentRecords, studentContractLabel, studentRecordStatusLabel, type StudentContractSummary } from "@/lib/studentRoster";
+import { PORTFOLIO_TRAINER_COLUMN, PORTFOLIO_TRAINER_LABEL, STUDENT_RECORD_STATUS_FILTERS, contractRenewalNotice, countStudentRecords, studentContractLabel, studentRecordStatusLabel, type StudentContractSummary } from "@/lib/studentRoster";
+import { businessDateYmd } from "@/lib/businessDate";
+import { useRenewalNoticeDays } from "@/hooks/useRenewalNoticeDays";
 import { normalizeSearchText } from "@/lib/normalizeSearchText";
 import { useEffect, useState, useRef, useCallback } from "react";
 import { supabase } from "@/integrations/supabase/client";
@@ -146,6 +148,8 @@ export default function StudentsManager() {
   const navigate = useNavigate();
   const { viewingCompany, isViewingCompany } = useMaster();
   const effectiveCompanyId = role === "master" ? (isViewingCompany ? viewingCompany?.id : null) : companyId;
+  const renewalNoticeDays = useRenewalNoticeDays(effectiveCompanyId);
+  const todayYmd = businessDateYmd();
   const canManageCompanyStudents = Boolean(session?.user?.id && effectiveCompanyId)
     && ["trainer", "coordinator", "admin", "master"].includes(role || "");
   const rolePrefix = role === "coordinator" ? "/coordinator" : role === "trainer" ? "/trainer" : "/admin";
@@ -631,6 +635,10 @@ export default function StudentsManager() {
                       <Badge variant="outline" className={s.currentContract?.planName ? "text-xs bg-primary/10 text-primary border-primary/30" : undefined}>
                         {studentContractLabel(s.currentContract)}
                       </Badge>
+                      {(() => {
+                        const renewalNotice = s.status === "active" ? contractRenewalNotice(s.currentContract, todayYmd, renewalNoticeDays) : null;
+                        return renewalNotice && <Badge variant="outline" className="text-xs bg-warning/15 text-warning border-warning/30">{renewalNotice}</Badge>;
+                      })()}
                       {s.status === "active" && !s.user_id && <Badge variant="outline" className="text-xs bg-destructive/10 text-destructive border-destructive/30">Sem acesso</Badge>}
                     </div>
                     <div className="flex min-w-0 flex-wrap gap-x-4 gap-y-1.5 text-xs text-muted-foreground font-sans">

@@ -27,6 +27,27 @@ export interface StudentContractSummary {
   planId: string | null;
   planName: string | null;
   termUnverified?: true;
+  /** Último dia do contrato vigente (AAAA-MM-DD), quando conhecido. */
+  endDate?: string | null;
+}
+
+/**
+ * Aviso de renovação na lista de alunos. O status do cadastro só vira "Aguardando renovação"
+ * no dia seguinte ao fim do plano; até lá o aluno aparece "Ativo". Este aviso aparece antes,
+ * dentro da antecedência configurada em Produto (renewal_notice_days).
+ */
+export function contractRenewalNotice(
+  contract: StudentContractSummary | null | undefined,
+  todayYmd: string,
+  noticeDays: number,
+): string | null {
+  const end = contract?.endDate;
+  if (!end || !/^\d{4}-\d{2}-\d{2}$/.test(end) || !/^\d{4}-\d{2}-\d{2}$/.test(todayYmd)) return null;
+  const days = Math.round((Date.parse(`${end}T00:00:00Z`) - Date.parse(`${todayYmd}T00:00:00Z`)) / 86_400_000);
+  if (!Number.isFinite(days) || days < 0 || days > noticeDays) return null;
+  if (days === 0) return "Renovar: plano vence hoje";
+  if (days === 1) return "Renovar: plano vence amanhã";
+  return `Renovar: plano vence em ${days} dias`;
 }
 
 export function studentContractLabel(contract: StudentContractSummary | null | undefined) {
