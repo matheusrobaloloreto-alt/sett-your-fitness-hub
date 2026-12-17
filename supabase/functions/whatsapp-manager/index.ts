@@ -1,4 +1,5 @@
 import { acknowledgeDashboardFeedback, loadDashboardFeedbackOrigin, readVerifiedFeedbackMessage } from "./dashboard-feedback.ts";
+import { studentLoginErrorMessage } from "../_shared/student-login-errors.ts";
 import { completeStudentLoginClaim, claimStudentLoginGeneration, issueStudentLoginToken, loadStudentLoginSnapshot, LoginPreflightError, verifyStudentLoginToken } from "../_shared/student-login-credentials.ts";
 import { dispatchMessageSequence } from "../_shared/message-sequence.ts";
 import { attributeManualWhatsAppEcho } from "../_shared/whatsappManualAttribution.ts";
@@ -134,7 +135,7 @@ function verifiedRecipientError(code: string) {
       "A conversa mudou de destinatário antes do envio. Reabra o contato e tente novamente.",
   };
   return {
-    error: messages[code] ||
+    error: messages[code] || studentLoginErrorMessage(code) ||
       "Não foi possível confirmar com segurança o destinatário.",
     code,
   };
