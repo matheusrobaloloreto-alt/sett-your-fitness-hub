@@ -14,14 +14,21 @@ const { session, rpc, rolesEq, membershipQuery, rolesQuery } = vi.hoisted(() => 
       ? { data: null, error: { message: "TypeError: Load failed" } }
       : { data: "student", error: null };
   });
-  const rolesEq = vi.fn(async () => ({ data: null, error: { message: "TypeError: Load failed" } }));
+  const rolesEq = vi.fn(async () => ({ data: [{ role: "student" }], error: null }));
   const rolesQuery: Record<string, unknown> = {};
   rolesQuery.select = vi.fn(() => rolesQuery);
   rolesQuery.eq = rolesEq;
   const membershipQuery: Record<string, unknown> = {};
   membershipQuery.select = vi.fn(() => membershipQuery);
   membershipQuery.eq = vi.fn(() => membershipQuery);
-  membershipQuery.limit = vi.fn(async () => ({ data: [{ company_id: "00000000-0000-4000-8000-000000000002" }], error: null }));
+  let membershipCalls = 0;
+  // A empresa também falha uma vez; o papel volta pelo fallback, mas a consulta deve ser refeita.
+  membershipQuery.limit = vi.fn(async () => {
+    membershipCalls += 1;
+    return membershipCalls === 1
+      ? { data: null, error: { message: "TypeError: Load failed" } }
+      : { data: [{ company_id: "00000000-0000-4000-8000-000000000002" }], error: null };
+  });
   return { session, rpc, rolesEq, membershipQuery, rolesQuery };
 });
 
@@ -56,5 +63,6 @@ describe("AuthProvider access lookup", () => {
     expect(screen.queryByText("erro de acesso")).not.toBeInTheDocument();
     expect(rpc).toHaveBeenCalledTimes(2);
     expect(rolesEq).toHaveBeenCalledTimes(1);
+    expect(membershipQuery.limit).toHaveBeenCalledTimes(2);
   });
 });

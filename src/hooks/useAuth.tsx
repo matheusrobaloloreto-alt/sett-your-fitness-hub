@@ -95,6 +95,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (companyRes.error) {
+        // Sem empresa o painel quebra em silêncio: trata como falha para tentar de novo.
+        lookupFailed = true;
         console.warn("Failed to resolve company membership:", companyRes.error.message);
       }
       return { resolvedRole, companyId: companyRes.data?.[0]?.company_id || null, lookupFailed };
