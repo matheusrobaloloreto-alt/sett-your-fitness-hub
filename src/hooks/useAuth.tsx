@@ -40,6 +40,9 @@ const AuthContext = createContext<AuthContextType>({
   signOut: async () => {},
 });
 
+// Esperas entre novas tentativas de descobrir o papel/empresa do usuário.
+const ACCESS_LOOKUP_RETRY_DELAYS_MS = [700, 2000];
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
@@ -63,50 +66,67 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
+    const lookupOnce = async () => {
+      const [roleRes, companyRes] = await Promise.all([
+        supabase.rpc("get_user_role", { _user_id: userId }),
+        supabase.from("company_members").select("company_id").eq("user_id", userId).limit(1),
+      ]);
+
+      let lookupFailed = false;
+      let resolvedRole = (roleRes.data as StaffRole) || null;
+
+      if (roleRes.error || !resolvedRole) {
+        if (roleRes.error) {
+          console.warn("Failed to resolve role via RPC, falling back to user_roles:", roleRes.error.message);
+        }
+
+        const fallbackRes = await supabase
+          .from("user_roles")
+          .select("role")
+          .eq("user_id", userId);
+
+        if (fallbackRes.error) {
+          lookupFailed = true;
+          resolvedRole = null;
+          console.error("Failed to resolve role from user_roles:", fallbackRes.error.message);
+        } else {
+          resolvedRole = resolvePrimaryRole((fallbackRes.data || []).map((row) => row.role));
+        }
+      }
+
+      if (companyRes.error) {
+        console.warn("Failed to resolve company membership:", companyRes.error.message);
+      }
+      return { resolvedRole, companyId: companyRes.data?.[0]?.company_id || null, lookupFailed };
+    };
+
     const request = (async () => {
-      try {
-        const [roleRes, companyRes] = await Promise.all([
-          supabase.rpc("get_user_role", { _user_id: userId }),
-          supabase.from("company_members").select("company_id").eq("user_id", userId).limit(1),
-        ]);
-
-        let lookupFailed = false;
-        let resolvedRole = (roleRes.data as StaffRole) || null;
-
-        if (roleRes.error || !resolvedRole) {
-          if (roleRes.error) {
-            console.warn("Failed to resolve role via RPC, falling back to user_roles:", roleRes.error.message);
-          }
-
-          const fallbackRes = await supabase
-            .from("user_roles")
-            .select("role")
-            .eq("user_id", userId);
-
-          if (fallbackRes.error) {
-            lookupFailed = true;
-            resolvedRole = null;
-            console.error("Failed to resolve role from user_roles:", fallbackRes.error.message);
-          } else {
-            resolvedRole = resolvePrimaryRole((fallbackRes.data || []).map((row) => row.role));
-          }
+      // Celular voltando do segundo plano costuma perder a 1a requisição (rede ainda acordando).
+      // Tenta de novo sozinho antes de mostrar a tela de erro.
+      for (let attempt = 0; attempt <= ACCESS_LOOKUP_RETRY_DELAYS_MS.length; attempt += 1) {
+        if (attempt > 0) {
+          await new Promise((resolve) => setTimeout(resolve, ACCESS_LOOKUP_RETRY_DELAYS_MS[attempt - 1]));
         }
-
-        if (companyRes.error) {
-          console.warn("Failed to resolve company membership:", companyRes.error.message);
+        if (activeUserId.current !== userId) return;
+        let result: Awaited<ReturnType<typeof lookupOnce>> | null = null;
+        try {
+          result = await lookupOnce();
+        } catch (err) {
+          console.error("Failed to fetch role/company:", err);
         }
-
         if (activeUserId.current !== userId) return;
-        setActualRole(resolvedRole);
-        setCompanyId(companyRes.data?.[0]?.company_id || null);
-        setAccessLookupFailed(lookupFailed);
-        if (!lookupFailed) roleFetchedFor.current = userId;
-      } catch (err) {
-        console.error("Failed to fetch role/company:", err);
-        if (activeUserId.current !== userId) return;
-        setActualRole(null);
-        setCompanyId(null);
-        setAccessLookupFailed(true);
+        if (result && !result.lookupFailed) {
+          setActualRole(result.resolvedRole);
+          setCompanyId(result.companyId);
+          setAccessLookupFailed(false);
+          roleFetchedFor.current = userId;
+          break;
+        }
+        if (attempt === ACCESS_LOOKUP_RETRY_DELAYS_MS.length) {
+          setActualRole(result?.resolvedRole ?? null);
+          setCompanyId(result?.companyId ?? null);
+          setAccessLookupFailed(true);
+        }
       }
       if (activeUserId.current === userId) setLoading(false);
     })();
@@ -166,6 +186,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       subscription.unsubscribe();
     };
   }, []);
+
+  // Se a verificação falhou (sem internet), tenta de novo quando a rede volta ou o app volta à tela.
+  useEffect(() => {
+    if (!accessLookupFailed) return;
+    const retry = () => {
+      if (document.visibilityState !== "visible" || !activeUserId.current) return;
+      setLoading(true);
+      void fetchRoleAndCompany(activeUserId.current);
+    };
+    window.addEventListener("online", retry);
+    document.addEventListener("visibilitychange", retry);
+    return () => {
+      window.removeEventListener("online", retry);
+      document.removeEventListener("visibilitychange", retry);
+    };
+  }, [accessLookupFailed]);
 
   const signOut = async () => {
     activeUserId.current = null;
