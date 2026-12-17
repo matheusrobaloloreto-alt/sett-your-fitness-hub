@@ -13,6 +13,8 @@ import { safePublicUrl } from "@/lib/platformSettingsClient";
 import { applyTheme } from "@/contexts/ThemeContext";
 import { formatCPF, formatCEP, formatPhone } from "@/lib/masks";
 import { isStoredBrazilianBillingProfileComplete } from "@/lib/publicBillingProfile";
+import { renewalReplacementNotice } from "@/lib/renewalReplacementNotice";
+import { businessDateYmd } from "@/lib/businessDate";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
@@ -83,6 +85,7 @@ export default function PublicPayment() {
   const [step, setStep] = useState<Step>("select_plan");
   const [loading, setLoading] = useState(false);
   const [isRenewal, setIsRenewal] = useState(false);
+  const [currentPlanEndDate, setCurrentPlanEndDate] = useState<string | null>(null);
   const [billingCountryCode, setBillingCountryCode] = useState("");
   // O servidor gera a cobrança com os dados de cobrança guardados no cadastro (CPF, CEP, rua,
   // número e bairro). Se faltar algum, o pagador confirma aqui antes de Pix/cartão.
@@ -193,6 +196,7 @@ export default function PublicPayment() {
         applyTheme(data.branding);
       }
       setIsRenewal(!!data.isRenewal);
+      setCurrentPlanEndDate(typeof data.currentPlanEndDate === "string" ? data.currentPlanEndDate : null);
       setAvailablePlans((data.plans as PlanOption[]) || []);
       setLoadingPlans(false);
     };
@@ -570,8 +574,8 @@ export default function PublicPayment() {
             </p>
           )}
           {isRenewal && (
-            <p className="text-sm text-primary/80 font-sans">
-              ✨ Você já possui uma matrícula ativa. Ao pagar, seu plano será estendido automaticamente.
+            <p className="text-sm text-muted-foreground font-sans" data-testid="renewal-replacement-notice">
+              {renewalReplacementNotice(currentPlanEndDate, businessDateYmd())}
             </p>
           )}
         </div>

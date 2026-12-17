@@ -318,7 +318,7 @@ Deno.serve(async (req) => {
           .gt("price", 0)
           .order("price"),
         supabase.from("enrollments")
-          .select("id")
+          .select("id, end_date")
           .eq("student_id", link.student_id)
           .eq("status", "active")
           .limit(1)
@@ -331,7 +331,7 @@ Deno.serve(async (req) => {
       const { data: company, error: companyError } = await supabase.from("companies").select("name,slug").eq("id",link.company_id).single();
       if (companyError || !company) throw new HttpError(503,"Identidade da empresa indisponível.");
       // Only brand and business policy are public checkout data; never expose internal templates.
-      return json({ student, plans: plans ?? [], isRenewal: !!enrollment, branding, company, business: productSettings.business, publicBrand: { company_name: productSettings.brand.company_name, terms_url: productSettings.brand.terms_url, privacy_url: productSettings.brand.privacy_url, support_email: productSettings.brand.support_email, support_whatsapp: productSettings.brand.support_whatsapp }, expiresAt: link.expires_at });
+      return json({ student, plans: plans ?? [], isRenewal: !!enrollment, currentPlanEndDate: enrollment?.end_date ?? null, branding, company, business: productSettings.business, publicBrand: { company_name: productSettings.brand.company_name, terms_url: productSettings.brand.terms_url, privacy_url: productSettings.brand.privacy_url, support_email: productSettings.brand.support_email, support_whatsapp: productSettings.brand.support_whatsapp }, expiresAt: link.expires_at });
     }
 
     if (action === "select-plan") {
