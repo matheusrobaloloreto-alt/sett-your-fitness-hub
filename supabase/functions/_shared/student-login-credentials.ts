@@ -49,6 +49,8 @@ export class LoginPreflightError extends HttpError {
 function fail(code: string, status = 409): never {
   throw new LoginPreflightError(code, status);
 }
+/** Conversations read per student before a destination can be chosen. */
+const CHAT_SCAN_LIMIT = 20;
 const encoder = new TextEncoder();
 const encode = (bytes: Uint8Array) =>
   btoa(String.fromCharCode(...bytes)).replace(/=/g, "").replace(/\+/g, "-")
@@ -93,14 +95,38 @@ export async function loadStudentLoginSnapshot(
   ).eq("company_id", input.companyId);
   const result = input.chatId
     ? await query.eq("id", input.chatId).maybeSingle()
-    : await query.eq("student_id", input.studentId).limit(2);
+    : await query.eq("student_id", input.studentId).limit(CHAT_SCAN_LIMIT);
   if (result.error) fail("student_login_preflight_unavailable", 503);
   const rows = input.chatId ? (result.data ? [result.data] : []) : result.data;
   if (!Array.isArray(rows)) fail("student_login_preflight_unavailable", 503);
-  if ((input.chatId && rows.length !== 1) || rows.length > 1) {
-    fail("student_login_chat_ambiguous");
+  if (input.chatId && rows.length !== 1) fail("student_login_chat_ambiguous");
+  let chat = rows[0] || null;
+  if (!input.chatId && rows.length > 1) {
+    // A student may keep an old conversation from another number (e.g. a
+    // previous country). The destination comes from the registered contact, so
+    // only conversations with that exact recipient can carry the access. A
+    // full page cannot prove there is no second match, so it stays blocked.
+    if (rows.length >= CHAT_SCAN_LIMIT) fail("student_login_chat_ambiguous");
+    const own = resolveVerifiedWhatsAppRecipient({
+      student,
+      requestedStudentId: input.studentId,
+      clientRemoteJid: input.remoteJid || student.whatsapp || student.phone,
+    });
+    if (own.ok === false) fail(own.code);
+    const matching = rows.filter((row: any) =>
+      row?.company_id === input.companyId &&
+      row?.student_id === input.studentId &&
+      resolveVerifiedWhatsAppRecipient({
+        student,
+        requestedStudentId: input.studentId,
+        chatStudentId: row.student_id,
+        chatRemoteJid: row.remote_jid,
+        clientRemoteJid: input.remoteJid || own.remoteJid,
+      }).ok
+    );
+    if (matching.length !== 1) fail("student_login_chat_ambiguous");
+    chat = matching[0];
   }
-  const chat = rows[0] || null;
   if (input.chatId && chat?.id !== input.chatId) {
     fail("student_login_chat_ambiguous");
   }

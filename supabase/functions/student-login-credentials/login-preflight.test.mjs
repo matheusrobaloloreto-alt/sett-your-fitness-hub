@@ -19,6 +19,7 @@ function setup(
     lateDuplicate = false,
     claimUnavailable = false,
     completionUnavailable = false,
+    extraChats = [],
   } = {},
 ) {
   const effects = [];
@@ -79,7 +80,7 @@ function setup(
       then: (resolve) =>
         Promise.resolve({
           data: table === "whatsapp_chats"
-            ? [chat]
+            ? [chat, ...extraChats]
             : table === "students"
             ? lateDuplicate
               ? offset === 0
@@ -445,4 +446,63 @@ test("access preflight checks later tenant pages before claiming unique phone ow
   });
   assert.equal(res.status, 409);
   assert.ok(!f.effects.includes("reset-password"));
+});
+
+const OLD_CHAT = "40000000-0000-4000-8000-000000000002";
+const oldNumberChat = {
+  id: OLD_CHAT,
+  company_id: COMPANY,
+  student_id: STUDENT,
+  remote_jid: "5561999990000@s.whatsapp.net",
+  instance_id: "60000000-0000-4000-8000-000000000001",
+};
+test("an old conversation from another number does not block the registered one", async () => {
+  const f = setup({ extraChats: [oldNumberChat] });
+  const res = await f.manager({
+    action: "preflight-student-login",
+    companyId: COMPANY,
+    studentId: STUDENT,
+    remoteJid: "12025550123@s.whatsapp.net",
+  });
+  assert.equal(res.status, 200);
+  const dto = await res.json();
+  assert.equal(dto.chatId, CHAT);
+  assert.equal(dto.remoteJid, "12025550123@s.whatsapp.net");
+  assert.ok(!f.effects.includes("reset-password"));
+});
+test("two conversations with the registered number stay blocked with a readable reason", async () => {
+  const f = setup({ extraChats: [{ ...oldNumberChat, remote_jid: "12025550123@s.whatsapp.net" }] });
+  const res = await f.manager({
+    action: "preflight-student-login",
+    companyId: COMPANY,
+    studentId: STUDENT,
+    remoteJid: "12025550123@s.whatsapp.net",
+  });
+  assert.equal(res.status, 409);
+  const dto = await res.json();
+  assert.equal(dto.code, "student_login_chat_ambiguous");
+  assert.match(dto.error, /desvincule a conversa repetida/);
+  assert.ok(!f.effects.includes("reset-password"));
+});
+test("only other-number conversations never become the destination", async () => {
+  const f = setup({ extraChats: [oldNumberChat] });
+  f.chat.remote_jid = "5561988887777@s.whatsapp.net";
+  const res = await f.manager({
+    action: "preflight-student-login",
+    companyId: COMPANY,
+    studentId: STUDENT,
+    remoteJid: "12025550123@s.whatsapp.net",
+  });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).code, "student_login_chat_ambiguous");
+});
+test("ambiguous registered phone keeps its own reason even with several conversations", async () => {
+  const f = setup({ ambiguous: true, extraChats: [oldNumberChat] });
+  const res = await f.manager({
+    action: "preflight-student-login",
+    companyId: COMPANY,
+    studentId: STUDENT,
+  });
+  assert.equal(res.status, 409);
+  assert.equal((await res.json()).code, "whatsapp_student_phone_ambiguous");
 });

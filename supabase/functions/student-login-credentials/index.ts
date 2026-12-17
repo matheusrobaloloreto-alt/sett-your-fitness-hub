@@ -12,6 +12,7 @@ import {
 } from "../_shared/student-login-credentials.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { assertTenantAccess, HttpError } from "../_shared/tenant-auth.ts";
+import { studentLoginErrorMessage } from "../_shared/student-login-errors.ts";
 import {
   createStudentAccount,
   ensureStudentAccountMembership,
@@ -181,7 +182,7 @@ export async function handleStudentLoginCredentials(req: Request) {
   } catch (err) {
     if (err instanceof LoginPreflightError) {
       return json(err.status, {
-        error:
+        error: studentLoginErrorMessage(err.code) ||
           "O contato ou o pedido de acesso mudou. Valide novamente antes de gerar ou enviar.",
         code: err.code,
       });
