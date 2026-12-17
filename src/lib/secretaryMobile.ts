@@ -16,12 +16,15 @@ export function shouldAutoOpenSecretaryChat(opts: {
     && opts.pathname.replace(/\/+$/, "") === "/trainer";
 }
 
-export function readSecretaryChatOpened(storage: Pick<Storage, "getItem"> | null | undefined): boolean {
-  try { return storage?.getItem(SECRETARY_CHAT_AUTO_OPEN_KEY) === "1"; } catch { return false; }
+const keyFor = (userId?: string | null) => `${SECRETARY_CHAT_AUTO_OPEN_KEY}:${userId ?? "anon"}`;
+
+/** Marcador por usuário: outra pessoa que entrar na mesma aba tem a própria abertura. */
+export function readSecretaryChatOpened(storage: Pick<Storage, "getItem"> | null | undefined, userId?: string | null): boolean {
+  try { return storage?.getItem(keyFor(userId)) === "1"; } catch { return false; }
 }
 
-export function markSecretaryChatOpened(storage: Pick<Storage, "setItem"> | null | undefined): void {
-  try { storage?.setItem(SECRETARY_CHAT_AUTO_OPEN_KEY, "1"); } catch { /* sem armazenamento: abre de novo na próxima vez */ }
+export function markSecretaryChatOpened(storage: Pick<Storage, "setItem"> | null | undefined, userId?: string | null): void {
+  try { storage?.setItem(keyFor(userId), "1"); } catch { /* sem armazenamento: abre de novo na próxima vez */ }
 }
 
 const firstName = (full?: string | null) => (full ?? "").trim().split(/\s+/)[0] || "";

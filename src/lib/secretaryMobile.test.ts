@@ -23,9 +23,10 @@ describe("session flag", () => {
   it("round-trips and tolerates missing or failing storage", () => {
     const map = new Map<string, string>();
     const storage = { getItem: (k: string) => map.get(k) ?? null, setItem: (k: string, v: string) => void map.set(k, v) };
-    expect(readSecretaryChatOpened(storage)).toBe(false);
-    markSecretaryChatOpened(storage);
-    expect(readSecretaryChatOpened(storage)).toBe(true);
+    expect(readSecretaryChatOpened(storage, "u1")).toBe(false);
+    markSecretaryChatOpened(storage, "u1");
+    expect(readSecretaryChatOpened(storage, "u1")).toBe(true);
+    expect(readSecretaryChatOpened(storage, "u2")).toBe(false);
     const broken = { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); } };
     expect(readSecretaryChatOpened(broken)).toBe(false);
     expect(() => markSecretaryChatOpened(broken)).not.toThrow();

@@ -41,7 +41,7 @@ describe('secretary phone shell', () => {
   it('opens the conversations once per session on the dashboard', async () => {
     shell();
     await waitFor(() => expect(state.openChatPanel).toHaveBeenCalledWith({ listFilter: 'all' }));
-    expect(sessionStorage.getItem(SECRETARY_CHAT_AUTO_OPEN_KEY)).toBe('1');
+    expect(sessionStorage.getItem(`${SECRETARY_CHAT_AUTO_OPEN_KEY}:test`)).toBe('1');
     cleanup();
     state.openChatPanel.mockClear();
     shell();
@@ -50,10 +50,19 @@ describe('secretary phone shell', () => {
   });
 
   it('Atendimento opens the unread list', async () => {
-    sessionStorage.setItem(SECRETARY_CHAT_AUTO_OPEN_KEY, '1');
+    sessionStorage.setItem(`${SECRETARY_CHAT_AUTO_OPEN_KEY}:test`, '1');
     shell('/trainer/students');
     fireEvent.click(await screen.findByRole('button', { name: /Atendimento/ }));
     expect(state.openChatPanel).toHaveBeenCalledWith({ listFilter: 'unread' });
+  });
+
+  it('does not open by itself later when she arrived through another page', async () => {
+    shell('/trainer/students');
+    await waitFor(() => expect(sessionStorage.getItem(`${SECRETARY_CHAT_AUTO_OPEN_KEY}:test`)).toBe('1'));
+    cleanup();
+    shell('/trainer');
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Ações rápidas' })).toBeInTheDocument());
+    expect(state.openChatPanel).not.toHaveBeenCalled();
   });
 
   it('keeps the usual dock for a trainer', async () => {

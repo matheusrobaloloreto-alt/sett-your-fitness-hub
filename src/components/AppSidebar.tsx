@@ -434,19 +434,27 @@ export function AppSidebar({ linen = false }: { linen?: boolean }) {
 function LinenMobileNav({ items }: { items: typeof managementItems }) {
   const { isMobile, openMobile, toggleSidebar } = useSidebar();
   const { isAvailable, openChatPanel, isChatPanelOpen } = useWhatsAppChatPanel();
-  const { actualRole } = useAuth();
+  const { actualRole, user } = useAuth();
   const location = useLocation();
   const reducedMotion = useReducedMotion();
   const isSecretary = actualRole === "secretary";
   const [chatView, setChatView] = useState<"all" | "unread">("all");
 
-  // Secretária no celular: abre nas Conversas uma vez por sessão (galeria H1).
+  // Secretária no celular: abre nas Conversas uma vez por sessão, só se ela chegar pelo painel (galeria H1).
+  // Se entrou por outra página, a sessão já conta como vista: nada abre sozinho no meio do trabalho.
+  const userId = user?.id ?? null;
   useEffect(() => {
+    if (!isSecretary || !isMobile || !isAvailable) return;
     let store: Storage | null = null;
     try { store = window.sessionStorage; } catch { store = null; }
-    if (!shouldAutoOpenSecretaryChat({ isSecretary, isMobile, isAvailable, pathname: location.pathname, alreadyOpened: readSecretaryChatOpened(store) })) return;
-    if (openChatPanel({ listFilter: "all" })) { setChatView("all"); markSecretaryChatOpened(store); }
-  }, [isSecretary, isMobile, isAvailable, location.pathname, openChatPanel]);
+    const alreadyOpened = readSecretaryChatOpened(store, userId);
+    if (alreadyOpened) return;
+    if (!shouldAutoOpenSecretaryChat({ isSecretary, isMobile, isAvailable, pathname: location.pathname, alreadyOpened })) {
+      markSecretaryChatOpened(store, userId);
+      return;
+    }
+    if (openChatPanel({ listFilter: "all" })) { setChatView("all"); markSecretaryChatOpened(store, userId); }
+  }, [isSecretary, isMobile, isAvailable, location.pathname, openChatPanel, userId]);
 
   // Tamanho confortável (galeria D1): base rem maior só no celular da secretária.
   useEffect(() => {

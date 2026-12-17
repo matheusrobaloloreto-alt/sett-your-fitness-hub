@@ -560,6 +560,7 @@ export default function WhatsAppChat({
   const [studentContexts, setStudentContexts] = useState<Record<string, StudentContext>>({});
   const [chatLabels, setChatLabels] = useState<Record<string, string[]>>({});
   const [scopeFilter, setScopeFilter] = useState<ChatScopeFilter>("all");
+  const requestScopeFilterRef = useRef(false);
   const [statusFilter, setStatusFilter] = useState<ChatStatusFilter>("all");
   const [mineOnly, setMineOnly] = useState(false);
   const [noWorkoutOnly, setNoWorkoutOnly] = useState(false);
@@ -1341,7 +1342,9 @@ export default function WhatsAppChat({
     ].join("|"));
     if (consumedNavigationRequestRef.current === requestKey) return;
     consumedNavigationRequestRef.current = requestKey;
-    if (navigationState.listFilter) setScopeFilter(navigationState.listFilter);
+    // Um filtro aberto por pedido (Atendimento) não vale para a próxima abertura sem filtro.
+    if (navigationState.listFilter) { setScopeFilter(navigationState.listFilter); requestScopeFilterRef.current = true; }
+    else if (requestScopeFilterRef.current) { setScopeFilter("all"); requestScopeFilterRef.current = false; }
     invalidateLoginDraft();
     let next = navigationState;
     try { if (navigationState.loginDraftId) next = consumeTransientLoginNavigation(navigationState.loginDraftId); }
