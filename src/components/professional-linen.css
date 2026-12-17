@@ -314,6 +314,66 @@ body[data-sett-professional-shell] :is([role="dialog"], [role="alertdialog"]) :i
   }
 }
 
+/* Secretária no celular (galeria 17/12/2026: H1 · N1 · Q2 · D1). */
+/* Cinco rótulos longos ("Atendimento", "Interessados") cabem inteiros a partir de 360 px. */
+.sett-linen-dock--secretary {
+  inset-inline: .5rem;
+  width: min(30rem, calc(100% - 1rem));
+  gap: .125rem;
+}
+
+.sett-linen-dock--secretary > :is(a, button) { padding-inline: 0; }
+
+.sett-linen-dock--secretary > :is(a, button) span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: .6rem;
+  letter-spacing: -.02em;
+}
+
+.sett-secretary-fab {
+  position: fixed;
+  z-index: 36;
+  right: 1rem;
+  bottom: calc(var(--sett-install-height, 0px) + max(.75rem, env(safe-area-inset-bottom, 0px)) + 5.25rem);
+  width: 3.5rem;
+  height: 3.5rem;
+  display: grid;
+  place-items: center;
+  border-radius: 9999px;
+  color: hsl(var(--primary-foreground));
+  background: hsl(var(--primary));
+  box-shadow: 0 10px 24px hsl(var(--primary) / .35);
+}
+
+.sett-secretary-fab:focus-visible {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: 3px;
+}
+
+.sett-secretary-fab svg {
+  width: 1.5rem;
+  height: 1.5rem;
+}
+
+@media (min-width: 768px) {
+  .sett-secretary-fab { display: none; }
+}
+
+@media (max-width: 767px) {
+  html:root[data-sett-comfort="secretary"] { font-size: 17px; }
+
+  html[data-sett-comfort="secretary"] .sett-linen-dock > :is(a, button) { min-height: 3.0625rem; }
+
+  .group\/sidebar-wrapper:has(.sett-linen-dock--secretary) { --sett-mobile-dock-height: 4.25rem; }
+
+  html[data-sett-comfort="secretary"] .sett-linen .sett-linen-content {
+    padding-bottom: calc(9.5rem + var(--sett-install-height, 0px) + env(safe-area-inset-bottom, 0px));
+  }
+}
+
 /* The fixed launcher also appears on routes outside the Linho shell. */
 .sett-chat-launcher {
   min-height: 2.875rem;
