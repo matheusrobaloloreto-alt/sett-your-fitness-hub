@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { friendlySignInError } from "@/lib/signInErrors";
 import { Navigate, useSearchParams, Link } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
@@ -60,7 +61,7 @@ export default function Auth() {
     if (isLogin) {
       const { error } = await supabase.auth.signInWithPassword({ email, password });
       if (error) {
-        toast({ title: "Erro ao entrar", description: error.message, variant: "destructive" });
+        toast({ title: "Erro ao entrar", description: friendlySignInError(error.message), variant: "destructive" });
       }
     } else {
       const { error } = await supabase.auth.signUp({
