@@ -23,6 +23,8 @@ export type WhatsAppChatPanelRequest = {
   eventDraft?: CompanyEventDraft;
   loginAccess?: { studentId: string; preflightToken: string };
   loginDraftId?: string;
+  /** Opens the list on this filter ("unread" = Atendimento da secretária). */
+  listFilter?: "all" | "unread";
 };
 
 export const WHATSAPP_CHAT_PANEL_EVENT = "sett:open-whatsapp-chat";

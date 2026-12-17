@@ -1341,6 +1341,7 @@ export default function WhatsAppChat({
     ].join("|"));
     if (consumedNavigationRequestRef.current === requestKey) return;
     consumedNavigationRequestRef.current = requestKey;
+    if (navigationState.listFilter) setScopeFilter(navigationState.listFilter);
     invalidateLoginDraft();
     let next = navigationState;
     try { if (navigationState.loginDraftId) next = consumeTransientLoginNavigation(navigationState.loginDraftId); }

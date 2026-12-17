@@ -20,8 +20,7 @@ import {
   BrainCircuit,
   KeyRound,
   Images,
-
-
+  Headset,
 } from "lucide-react";
 import { motion, useReducedMotion } from "framer-motion";
 import { NavLink } from "@/components/NavLink";
@@ -58,6 +57,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { useWhatsAppChatPanel } from "@/components/WhatsAppChatPanelContext";
 import { useEffect, useState } from "react";
+import { SecretaryQuickActions } from "@/components/SecretaryQuickActions";
+import { markSecretaryChatOpened, readSecretaryChatOpened, shouldAutoOpenSecretaryChat } from "@/lib/secretaryMobile";
 
 // Map sidebar items to permission modules
 const moduleMap: Record<string, PermissionModule> = {
@@ -433,7 +434,28 @@ export function AppSidebar({ linen = false }: { linen?: boolean }) {
 function LinenMobileNav({ items }: { items: typeof managementItems }) {
   const { isMobile, openMobile, toggleSidebar } = useSidebar();
   const { isAvailable, openChatPanel, isChatPanelOpen } = useWhatsAppChatPanel();
+  const { actualRole } = useAuth();
+  const location = useLocation();
   const reducedMotion = useReducedMotion();
+  const isSecretary = actualRole === "secretary";
+  const [chatView, setChatView] = useState<"all" | "unread">("all");
+
+  // Secretária no celular: abre nas Conversas uma vez por sessão (galeria H1).
+  useEffect(() => {
+    let store: Storage | null = null;
+    try { store = window.sessionStorage; } catch { store = null; }
+    if (!shouldAutoOpenSecretaryChat({ isSecretary, isMobile, isAvailable, pathname: location.pathname, alreadyOpened: readSecretaryChatOpened(store) })) return;
+    if (openChatPanel({ listFilter: "all" })) { setChatView("all"); markSecretaryChatOpened(store); }
+  }, [isSecretary, isMobile, isAvailable, location.pathname, openChatPanel]);
+
+  // Tamanho confortável (galeria D1): base rem maior só no celular da secretária.
+  useEffect(() => {
+    if (!isSecretary || !isMobile) return;
+    const root = document.documentElement;
+    root.dataset.settComfort = "secretary";
+    return () => { delete root.dataset.settComfort; };
+  }, [isSecretary, isMobile]);
+
   if (!isMobile) return null;
 
   const shortcut = (title: string, label = title) => {
@@ -447,16 +469,47 @@ function LinenMobileNav({ items }: { items: typeof managementItems }) {
   };
   const press = reducedMotion ? undefined : { scale: 0.95 };
   const spring = { type: "spring", mass: 1, stiffness: 310, damping: 31 } as const;
+  const menuButton = (
+    <motion.button type="button" onClick={toggleSidebar} aria-expanded={openMobile} aria-haspopup="dialog"
+      data-sett-mobile-menu-trigger whileTap={press} transition={spring}>
+      <Settings aria-hidden="true" />
+      <span>Menu</span>
+    </motion.button>
+  );
+
+  // Secretária (galeria N1 + Q2): Conversas · Atendimento · Alunos · Interessados · Menu e o botão +.
+  if (isSecretary && isAvailable) {
+    const openChat = (view: "all" | "unread") => { if (openChatPanel({ listFilter: view })) setChatView(view); };
+    return (
+      <>
+        <nav className="sett-linen-dock sett-linen-dock--secretary" aria-label="Navegação rápida">
+          <motion.button type="button" onClick={() => openChat("all")} aria-haspopup="dialog"
+            aria-expanded={isChatPanelOpen && chatView === "all"} whileTap={press} transition={spring}>
+            <WhatsAppIcon />
+            <span>Conversas</span>
+          </motion.button>
+          <motion.button type="button" onClick={() => openChat("unread")} aria-haspopup="dialog"
+            aria-expanded={isChatPanelOpen && chatView === "unread"} title="Conversas esperando resposta"
+            whileTap={press} transition={spring}>
+            <Headset aria-hidden="true" />
+            <span>Atendimento</span>
+          </motion.button>
+          {shortcut("Alunos")}
+          {shortcut("Interessados")}
+          {menuButton}
+        </nav>
+        <SecretaryQuickActions hidden={openMobile || isChatPanelOpen}
+          canPaymentLink={items.some(item => item.title === "Alunos")}
+          canRegistration={items.some(item => item.title === "Interessados")} />
+      </>
+    );
+  }
 
   return (
     <nav className="sett-linen-dock" aria-label="Navegação rápida">
       {shortcut("Dashboard", "Painel")}
       {shortcut("Alunos")}
-      <motion.button type="button" onClick={toggleSidebar} aria-expanded={openMobile} aria-haspopup="dialog"
-        data-sett-mobile-menu-trigger whileTap={press} transition={spring}>
-        <Settings aria-hidden="true" />
-        <span>Menu</span>
-      </motion.button>
+      {menuButton}
       {isAvailable && (
         <motion.button type="button" onClick={() => openChatPanel()} aria-expanded={isChatPanelOpen}
           aria-haspopup="dialog" whileTap={press} transition={spring}>
