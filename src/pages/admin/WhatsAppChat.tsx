@@ -3473,7 +3473,8 @@ export default function WhatsAppChat({
               </div>
             ) : (
               <div className="flex h-full min-h-0 min-w-0 flex-col">
-                <div className={cn("flex min-w-0 items-center gap-2 border-b p-2.5 sm:gap-3 sm:p-3", whatsappDark.border, whatsappDark.header)}>
+                {/* Os botões descem para a linha de baixo quando não cabem; nunca espremem nome, status e responsável. */}
+                <div className={cn("flex min-w-0 flex-wrap items-center gap-2 border-b p-2.5 sm:gap-x-3 sm:p-3", whatsappDark.border, whatsappDark.header)}>
                   <Button
                     variant="ghost"
                     size="icon"
@@ -3484,7 +3485,7 @@ export default function WhatsAppChat({
                     <ArrowLeft className="h-4 w-4" />
                   </Button>
                   {renderAvatar(selectedChat, "h-9 w-9")}
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1 basis-44 sm:basis-72">
                     {editingName ? (
                       <div className="flex items-center gap-1">
                         <Input
@@ -3533,7 +3534,7 @@ export default function WhatsAppChat({
                       <AttendanceControls chat={selectedChat} members={teamMembers} onPatch={patchChat} />
                     </div>
                   </div>
-                  <div className="flex max-w-[48%] shrink-0 items-center justify-end gap-1 overflow-hidden min-[420px]:max-w-[56%] sm:max-w-none sm:flex-wrap sm:overflow-visible">
+                  <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1">
                     <ChatNotesButton key={`notes-${selectedChat.id}`} chatId={selectedChat.id} userId={user?.id} authorNames={senderNames} canDeleteAny={canFilterByTrainer} />
                     <ChatReminderButton key={`reminder-${selectedChat.id}`} chatId={selectedChat.id} members={teamMembers} userId={user?.id} reminders={chatReminders} onChanged={() => void reloadReminders()} />
                     <Button
